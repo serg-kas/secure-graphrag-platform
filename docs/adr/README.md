@@ -1,0 +1,9 @@
+# Architecture Decision Records
+
+| ADR | Тема | Статус |
+|---|---|---|
+| [0001](0001-stack-selection.md) | Выбор технологического стека | Draft |
+| 0002 | GraphRAG vs vector-only | Planned |
+| 0003 | RBAC: payload-теги + `CAN_ACCESS` | Planned |
+| 0004 | LangGraph vs линейные цепочки | Planned |
+| 0005 | Модель: Qwen2.5-VL vs текстовая LLM + OCR | Planned |
