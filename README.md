@@ -66,10 +66,10 @@
 
 ## Структура репозитория
 
-├── infra/ # docker-compose, Helm, Vault, observability
-├── backend/ # FastAPI, LangGraph-агенты, ingestion, guardrails, RBAC
-├── docs/ # ADD, ADR, диаграммы
-└── data/ # локальные датасеты (не коммитятся)
+├── infra/ # docker-compose, Helm, Vault, observability  
+├── backend/ # FastAPI, LangGraph-агенты, ingestion, guardrails, RBAC  
+├── docs/ # ADD, ADR, диаграммы  
+└── data/ # локальные датасеты (не коммитятся)  
 
 ## Быстрый старт
 
@@ -81,12 +81,12 @@
 
 ## Документация
 
-[ADD — Architecture Description Document](https://docs/ADD.md)
+[ADD — Architecture Description Document](docs/ADD.md)
 
-[ADR — Architecture Decision Records](https://docs/adr/)
+[ADR — Architecture Decision Records](docs/adr/)
 
-[Диаграммы](https://docs/diagrams/)
+[Диаграммы](docs/diagrams/)
 
 ## Лицензия
 
-[MIT](https://license/)
+[MIT](LICENSE)
