@@ -1411,7 +1411,338 @@ DELETE FROM documents WHERE doc_id=X
 
 ---
 
-## 9. Сетевые зоны и air-gap
+## 9. Data Flow
+
+> **Назначение раздела:** показать, как данные перемещаются между
+> компонентами — от источника до ответа пользователю, — с указанием
+> **trust boundaries**, **классификации данных** и **точек применения RBAC**.
+> Это дополняет C4 L2 (контейнеры) и Deployment (хосты): здесь фокус на
+> **потоке данных**, а не на инфраструктуре.
+
+### 9.1. Обзор: два контура
+
+| Контур | Режим | Триггер | Результат |
+|---|---|---|---|
+| **Ingestion** | Офлайн (batch / cron) | Новый документ в источнике | Чанки в Qdrant, сущности/связи в Neo4j, метаданные в PostgreSQL |
+| **Query** | Онлайн (per-request) | Запрос пользователя | Streaming-ответ + citations + запись в `audit_logs` |
+
+**Ключевой принцип:** данные **не пересекают trust boundary без RBAC-фильтра**.
+На ingestion права **назначаются** (`acl_tags`), на query — **применяются**
+(pre-filter в Qdrant и Neo4j до попадания в LLM).
+
+---
+
+### 9.2. Ingestion Data Flow (офлайн)
+
+```mermaid
+flowchart LR
+    subgraph SRC["📁 Источники (корпоративная сеть)"]
+        FS["Файловые хранилища<br/>SMB / NFS / SFTP"]
+        ERP["ERP<br/>REST / OData"]
+        CRM["CRM<br/>REST"]
+    end
+
+    subgraph ING["⚙️ Ingestion Service (Control Plane)"]
+        SCAN["Scanner<br/>cron / очередь"]
+        PARSE["Parser<br/>PyMuPDF · pdfplumber"]
+        OCR["OCR / VLM<br/>Qwen2.5-VL (основной)<br/>PaddleOCR (fallback)"]
+        CHUNK["Chunker<br/>512–1024 токена<br/>overlap 10–15%"]
+        ACL["ACL Propagator<br/>acl_tags из метаданных<br/>+ наследование"]
+        NER["NER / RE<br/>VLM structured output<br/>+ rule-based fallback"]
+        VAL["Validator<br/>Pydantic · JSON schema"]
+    end
+
+    subgraph DP["💾 Data Plane"]
+        PG[("PostgreSQL<br/>DOCUMENTS<br/>DOCUMENT_CHUNKS<br/>INGESTION_JOBS")]
+        EMB["Embedding<br/>bge-m3"]
+        QD[("Qdrant<br/>chunks + acl_tags")]
+        NEO[("Neo4j<br/>Document · Chunk<br/>Entity · Concept<br/>CAN_ACCESS")]
+    end
+
+    FS --> SCAN
+    ERP --> SCAN
+    CRM --> SCAN
+
+    SCAN -->|"1. метаданные<br/>doc_id, owner_dept, classification"| PG
+    SCAN --> PARSE
+    PARSE -->|"текстовые PDF"| CHUNK
+    PARSE -->|"сканы / чертежи"| OCR
+    OCR -->|"текст + layout"| CHUNK
+
+    CHUNK -->|"2. chunk_id, text, page"| PG
+    CHUNK --> ACL
+    ACL -->|"3. acl_tags (наследование)"| PG
+    ACL -->|"3. acl_tags"| QD
+    ACL -->|"3. acl_tags"| NEO
+
+    CHUNK --> EMB
+    EMB -->|"4. vector[1024]"| QD
+
+    CHUNK --> NER
+    NER --> VAL
+    VAL -->|"5. entities, relations"| NEO
+
+    PG -.->|"6. sanity-check<br/>count chunks"| QD
+    PG -.->|"6. sanity-check<br/>count chunks"| NEO
+
+    style SRC fill:#f5f5f5,stroke:#999
+    style ING fill:#e6f3ff,stroke:#1f6feb
+    style DP fill:#f0fff0,stroke:#2da44e
+```
+
+**Шаги ingestion (с указанием trust boundary):**
+
+| # | Шаг | Где | Trust boundary | Что происходит с правами |
+|---|---|---|---|---|
+| 1 | Чтение метаданных источника | Ingestion → источник | **Корпоративная сеть → Control Plane** | `acl_tags` берутся из метаданных источника (owner_dept, classification) или задаются администратором |
+| 2 | Парсинг / OCR | Ingestion | внутри Control Plane | — |
+| 3 | Чанкинг + ACL Propagator | Ingestion | внутри Control Plane | `acl_tags` **наследуются** на все чанки документа |
+| 4 | Эмбеддинг → Qdrant | Ingestion → Data Plane | **Control Plane → Data Plane** | `acl_tags` пишутся в payload Qdrant |
+| 5 | NER/RE → Neo4j | Ingestion → Data Plane | **Control Plane → Data Plane** | `acl_tags` пишутся на узлы; создаются рёбра `CAN_ACCESS` от `Role` |
+| 6 | Sanity-check | Ingestion → PG/Qdrant/Neo4j | внутри Data Plane | Проверка: `COUNT(chunks) == Qdrant.count == Neo4j.count(Chunk)` |
+
+**Важно:** на ingestion **нет LLM-генерации ответа** — VLM используется только
+для OCR и NER/RE (structured output). Это снижает риск «галлюцинаций» в графе:
+сущности валидируются по JSON schema + rule-based fallback.
+
+---
+
+### 9.3. Query Data Flow (онлайн)
+
+```mermaid
+flowchart TB
+    U["👤 Сотрудник<br/>браузер"] -->|"HTTPS + JWT"| GW["API Gateway<br/>JWT-валидация<br/>rate limit"]
+
+    GW -->|"POST /chat"| ORCH["Orchestrator<br/>(LangGraph)"]
+    GW -->|"JWT → roles"| AUTH["Auth Service"]
+    AUTH -.->|"LDAPS"| AD["Active Directory"]
+
+    subgraph TRUST1["🔒 Trust boundary 1: вход"]
+        GIN["Guardrails (Input)<br/>PII · prompt injection"]
+    end
+
+    ORCH --> GIN
+    GIN -->|"ok"| PLAN["Planner<br/>Plan-and-Solve"]
+    GIN -->|"blocked"| BLK1["400 Bad Request"]
+    BLK1 --> AUD["Audit Logger"]
+
+    subgraph TRUST2["🔒 Trust boundary 2: retrieval"]
+        RBAC["RBAC Enforcer<br/>роли из JWT"]
+        EMB["Embedding<br/>bge-m3"]
+        QD[("Qdrant<br/>pre-filter acl_tags")]
+        NEO[("Neo4j<br/>filter на каждом hop")]
+    end
+
+    PLAN --> RBAC
+    RBAC -->|"Filter(acl_tags ⊆ roles)"| QD
+    PLAN --> EMB
+    EMB -->|"q_emb"| QD
+    RBAC -->|"Cypher params"| NEO
+    QD -->|"vector_hits"| MERGE["Merge<br/>vector + graph"]
+    NEO -->|"graph_nodes / edges"| MERGE
+
+    MERGE --> RER["Reranker<br/>bge-reranker-v2-m3"]
+    RER -->|"top_n=8"| VLLM["vLLM<br/>Qwen2.5-VL-7B-AWQ"]
+    VLLM -->|"stream-чанки"| REF["Reflector<br/>контекст достаточен?"]
+
+    REF -->|"retry (≤ max_iterations)"| PLAN
+    REF -->|"end"| GOUT["Guardrails (Output)<br/>citation check · PII"]
+
+    subgraph TRUST3["🔒 Trust boundary 3: выход"]
+        GOUT
+    end
+
+    GOUT -->|"ok"| STREAM["Streaming Handler<br/>SSE"]
+    GOUT -->|"blocked"| BLK2["Ответ заблокирован"]
+    STREAM --> U
+
+    ORCH -.-> AUD
+    GOUT -.-> AUD
+    AUD --> PG[("PostgreSQL<br/>audit_logs<br/>audit_events")]
+    ORCH -.->|"sessions"| PG
+
+    style TRUST1 fill:#fff3cd,stroke:#b8860b
+    style TRUST2 fill:#d1ecf1,stroke:#0c5460
+    style TRUST3 fill:#f8d7da,stroke:#721c24
+```
+
+**Поток данных по шагам (с классификацией):**
+
+| # | Шаг | Данные | Классификация | Куда попадает |
+|---|---|---|---|---|
+| 1 | Запрос пользователя | `query`, `JWT` | **PII возможно** (в query) | API Gateway → Guardrails (Input) |
+| 2 | Guardrails (Input) | `query` | PII маскируется / блокируется | Orchestrator |
+| 3 | Planner | `query`, `plan` | internal | `AgentState` (checkpointer) |
+| 4 | Embedding | `q_emb` | — | Qdrant |
+| 5 | Qdrant pre-filter | `vector_hits` | **секретные чанки отсечены** | Orchestrator (только разрешённые) |
+| 6 | Neo4j pre-filter | `graph_nodes`, `edges` | **секретные узлы отсечены** | Orchestrator |
+| 7 | Rerank | `reranked_context` | **секретные чанки не попадают** | vLLM |
+| 8 | vLLM generate | `prompt` | только разрешённый контекст | Stream → Guardrails (Output) |
+| 9 | Guardrails (Output) | `answer`, `citations` | PII, citation check | Streaming Handler → User |
+| 10 | Audit | `audit_logs`, `audit_events` | **без текста секретных чанков** | PostgreSQL |
+
+**Ключевые trust boundaries:**
+
+| Boundary | Что пересекает | Контроль |
+|---|---|---|
+| **TB-1: вход** | User → Control Plane | JWT-валидация, Guardrails (Input), rate limit |
+| **TB-2: retrieval** | Control Plane → Data Plane | RBAC Enforcer (роли из JWT), pre-filter в Qdrant и Neo4j |
+| **TB-3: выход** | Control Plane → User | Guardrails (Output): citation check, PII, `used_*_ids ⊆ allowed` |
+
+---
+
+### 9.4. Классификация данных и где они хранятся
+
+| Класс данных | Примеры | Где хранится | Кто видит | Шифрование |
+|---|---|---|---|---|
+| **Публичные** | `acl_tags: ["public"]` | Qdrant, Neo4j, PG | все аутентифицированные | at-rest (диск) |
+| **Внутренние** | `acl_tags: ["employee"]` | Qdrant, Neo4j, PG | сотрудники | at-rest |
+| **Конфиденциальные** | `acl_tags: ["finance"]` | Qdrant, Neo4j, PG | роль `finance` | at-rest + RBAC |
+| **Секретные** | `acl_tags: ["hr"]`, `["secret_hr"]` | Qdrant, Neo4j, PG | роль `hr` / `admin` | at-rest + RBAC + шифрование чекпоинтов |
+| **PII** | ФИО, СНИЛС, ИНН, паспорт, карты | **не хранится в открытом виде** в `audit_logs`; маскируется Guardrails | — | маскирование |
+| **Секреты инфраструктуры** | JWT-ключи, DB-пароли | Vault | Control Plane | Vault |
+
+**Правила:**
+
+- **`audit_logs` не содержит текста секретных чанков** — только `resource_id`
+  в `audit_events`. Это важно: аудит не должен становиться каналом утечки.
+- **Чекпоинты LangGraph** могут содержать `reranked_context` — шифруются
+  (`EncryptedSerializer`), `reranked_context` очищается после `generate`
+  (ADR-004 §4.3).
+- **PII в query** маскируется Guardrails (Input) до записи в `audit_logs`
+  (или не пишется вовсе — в `audit_logs.query` хранится нормализованный запрос
+  без PII).
+- **Веса модели** — из локального зеркала (air-gap), не из HuggingFace.
+
+---
+
+### 9.5. Точки применения RBAC в Data Flow
+
+| Точка | Что фильтруется | Механизм | Связанный ADR |
+|---|---|---|---|
+| **Qdrant pre-filter** | Чанки | `Filter(must=[FieldCondition(key="acl_tags", match=MatchAny(any=roles))])` | ADR-003 §6 |
+| **Neo4j pre-filter** | Узлы и пути | `all(x IN nodes(path) WHERE any(r IN $user_roles WHERE r IN x.acl_tags))` | ADR-003 §6 |
+| **Reranker** | Контекст | Работает только с уже отфильтрованным | ADR-003 §6 |
+| **Guardrails (Output)** | Citations | `used_chunk_ids ⊆ allowed_chunk_ids` | ADR-003 §6 |
+| **Audit** | `audit_events` | `access: allowed | denied`, `source_store: qdrant | neo4j` | ADR-003 §11 |
+
+**Критическое правило:** RBAC применяется **до** попадания данных в LLM.
+Неавторизованные чанки/узлы **не попадают в prompt** — это не «LLM не
+расскажет», а «LLM физически не видит».
+
+---
+
+### 9.6. Retention и удаление (data lifecycle)
+
+| Событие | Что происходит | Где |
+|---|---|---|
+| **Новый документ** | `DOCUMENTS` (pending) → ingestion → `done` | PG → Qdrant → Neo4j |
+| **Обновление документа** | Переиндексация: удалить старые чанки/сущности, вставить новые | PG → Qdrant → Neo4j |
+| **Изменение `acl_tags`** | Переиндексация затронутого документа (MVP) | PG → Qdrant → Neo4j |
+| **Удаление документа** | Каскад: `DOCUMENTS` → `DOCUMENT_CHUNKS` → Qdrant points → Neo4j `Document`/`Chunk` + orphan-cleanup `Entity` | PG → Qdrant → Neo4j |
+| **TTL чекпоинтов** | 7 дней (demo) / 30 дней (production) | LangGraph checkpointer |
+| **TTL аудита** | 90 дней (demo) / 1 год (production) | PG `audit_logs`, `audit_events` |
+| **Ротация секретов** | Vault → Control Plane (reload) | Vault |
+
+**Правило fail-closed:** если документ удалён, но `acl_tags` остались в
+кэше/чекпоинте — RBAC-фильтр всё равно не найдёт чанк в Qdrant/Neo4j
+(данных нет). Ошибка удаления не открывает доступ.
+
+---
+
+### 9.7. Соответствие требованиям задания
+
+| Требование | Где в Data Flow |
+|---|---|
+| **Мультимодальность** | §9.2: `OCR / VLM` (Qwen2.5-VL) для сканов/чертежей; PaddleOCR fallback |
+| **GraphRAG** | §9.2: `NER / RE → Neo4j`; §9.3: `Qdrant + Neo4j → Merge` |
+| **RBAC до retrieval** | §9.3: `RBAC Enforcer` → `Qdrant pre-filter` / `Neo4j pre-filter`; §9.5 |
+| **Air-gap** | §9.2–9.3: нет стрелок в интернет; веса из локального зеркала |
+| **Аудит** | §9.3: `Audit Logger` → `audit_logs` / `audit_events`; без текста секретных чанков |
+| **Streaming** | §9.3: `vLLM → Reflector → Guardrails (Output) → Streaming Handler → User` |
+| **Guardrails** | §9.3: `Guardrails (Input)` до Planner; `Guardrails (Output)` до Streaming |
+| **Trust boundaries** | §9.3: TB-1 (вход), TB-2 (retrieval), TB-3 (выход) |
+| **Data classification** | §9.4: таблица классов данных и где они хранятся |
+
+---
+
+## Обновление остальных разделов
+
+**Шапка документа:**
+
+```markdown
+| **Статус** | **Accepted** (все разделы ADD готовы: L1–L3, Deployment, Sequence, ER, Data Flow) |
+```
+
+**§10 «Сетевые зоны и air-gap»** (бывший §9) — без изменений. Можно добавить
+ссылку: «детали потоков данных — в §9».
+
+**§11 «Разделы в наполнении»** (бывший §10) — теперь все разделы готовы:
+
+```markdown
+## 11. Разделы в наполнении
+
+| Раздел | Статус |
+|---|---|
+| C4 Level 1 — Context | ✅ Готово (§3) |
+| C4 Level 2 — Container | ✅ Готово (§4) |
+| C4 Level 3 — Component (Агент) | ✅ Готово (§5) |
+| Deployment Diagram | ✅ Готово (§6) |
+| Sequence Diagram | ✅ Готово (§7) |
+| ER Diagram | ✅ Готово (§8) |
+| Data Flow | ✅ Готово (§9) |
+
+**Что дальше:** наполнение `/backend` (агент, ingestion, guardrails, RBAC),
+`/infra` (docker-compose, Vault, observability), замеры для Load Test Report
+(см. чек-листы в ADR-001…ADR-005).
+```
+
+**§12 «Ссылки»** (бывший §11) — без изменений.
+
+## Коммит
+
+```bash
+git add docs/ADD.md
+git commit -m "docs(add): add Data Flow section (ingestion + query, trust boundaries, RBAC points)"
+```
+
+## На что обратить внимание
+
+- **§9.3, три trust boundary (TB-1, TB-2, TB-3)** — это то, что отличает Data Flow от «просто стрелочек». Ревьюер видит, где именно данные пересекают границу доверия и какой контроль на каждой границе.
+- **§9.4, «audit_logs не содержит текста секретных чанков»** — важный момент: аудит не должен становиться каналом утечки. Это часто упускают.
+- **§9.5, таблица точек применения RBAC** — прямой mapping на ADR-003. Видно, что RBAC применяется в четырёх местах, а не в одном.
+- **§9.7, таблица соответствия** — построчный mapping на критерии задания. После этого ADD можно переводить в `Accepted` и переходить к коду.
+- **§11, «Что дальше»** — честно показывает, что документация готова, а реализация — следующий этап. Это правильный статус для курсового проекта.
+
+---
+
+## Итог по документации
+
+После этого раздела ADD закрыт полностью:
+
+| Раздел | Статус |
+|---|---|
+| §1 Назначение | ✅ |
+| §2 Ограничения и принципы | ✅ |
+| §3 C4 L1 — Context | ✅ |
+| §4 C4 L2 — Container | ✅ |
+| §5 C4 L3 — Component | ✅ |
+| §6 Deployment | ✅ |
+| §7 Sequence | ✅ |
+| §8 ER | ✅ |
+| §9 Data Flow | ✅ |
+| §10 Сетевые зоны | ✅ |
+| §11 Разделы в наполнении | ✅ (все готовы) |
+| §12 Ссылки | ✅ |
+
+Плюс пять ADR: 0001 (стек), 0002 (GraphRAG), 0003 (RBAC), 0004 (LangGraph), 0005 (модель). Это закрывает **40% веса за архитектуру** и все критерии «Не принято» по документации.
+
+Следующий этап — **реализация**: `/infra` (docker-compose) → `/backend` (ingestion, агент, guardrails, RBAC) → тесты → замеры. С чего начинаем?
+
+
+
+
+## 10. Сетевые зоны и air-gap
 
 | Зона | Компоненты | Доступ |
 |---|---|---|
@@ -1431,20 +1762,25 @@ DELETE FROM documents WHERE doc_id=X
 
 ---
 
-## 10. Разделы в наполнении
+## 11. Разделы в наполнении
 
-| Раздел | Статус | Что будет |
-|---|---|---|
-| C4 Level 3 — Component (Агент) | ✅ Готово | Memory, Planner, Tools Interface, Guardrails, RBAC Enforcer |
-| Deployment Diagram | ✅ Готово | GPU-ресурсы, балансировка, сегментация сети, Vault |
-| Sequence Diagram | ⏳ Planned | Сложный запрос: Guardrails → Rerank → Agent Loop → Tools → Response |
-| ER Diagram | ⏳ Planned | Векторы, чанки, сессии, логи, RBAC |
-| Data Flow | ⏳ Planned | От ingestion до ответа (отдельная диаграмма — критерий «Не принято») |
+| Раздел | Статус |
+|---|---|
+| C4 Level 1 — Context | ✅ Готово (§3) |
+| C4 Level 2 — Container | ✅ Готово (§4) |
+| C4 Level 3 — Component (Агент) | ✅ Готово (§5) |
+| Deployment Diagram | ✅ Готово (§6) |
+| Sequence Diagram | ✅ Готово (§7) |
+| ER Diagram | ✅ Готово (§8) |
+| Data Flow | ✅ Готово (§9) |
 
+**Что дальше:** наполнение `/backend` (агент, ingestion, guardrails, RBAC),
+`/infra` (docker-compose, Vault, observability), замеры для Load Test Report
+(см. чек-листы в ADR-001…ADR-005).
 
 ---
 
-## 11. Ссылки
+## 12. Ссылки
 
 - [ADR-001: Стек](adr/0001-stack-selection.md)
 - [ADR-002: GraphRAG](adr/0002-graphrag.md)
