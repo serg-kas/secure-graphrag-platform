@@ -497,7 +497,271 @@ JSON — retry с `temperature=0`, затем fallback на `next_action="retrie
 
 ---
 
-## 6. Сетевые зоны и air-gap
+## 6. Deployment Diagram
+
+> **Примечание о нотации:** у Mermaid нет нативного `C4Deployment`, поэтому
+> используется `flowchart` с `subgraph`, где `subgraph` = физический хост или
+> сетевая зона. Это стандартная практика для Mermaid-деплой-диаграмм.
+
+### 6.1. Диаграмма (demo-профиль, single-host + зоны)
+
+```mermaid
+flowchart TB
+    subgraph EXT["🌐 Internet"]
+        NOINT["❌ Air-gap<br/>нет исходящих соединений"]
+    end
+
+    subgraph CORP["🏢 Корпоративная сеть"]
+        U1["Сотрудник<br/>браузер"]
+        U2["Администратор<br/>браузер"]
+        AD["Active Directory<br/>LDAPS :636"]
+        FS["Файловые хранилища<br/>SMB/NFS/SFTP"]
+    end
+
+    subgraph HOST["🖥️ Demo-хост: Ubuntu 22.04 LTS<br/>CPU 8 cores · RAM 32 GB · NVMe 500 GB"]
+        subgraph DMZ["DMZ · 172.20.10.0/24"]
+            LB["Nginx<br/>TLS termination<br/>rate limit<br/>:443"]
+            FE["Frontend<br/>Streamlit<br/>:8501"]
+            GW["API Gateway<br/>FastAPI<br/>:8000"]
+        end
+
+        subgraph CTRL["Control Plane · 172.20.20.0/24"]
+            AUTH["Auth Service<br/>:8001"]
+            ORCH["Orchestrator<br/>LangGraph<br/>:8002"]
+            GUARD["Guardrails<br/>Presidio<br/>:8003"]
+            ING["Ingestion<br/>batch / cron"]
+        end
+
+        subgraph DATA["Data Plane · 172.20.30.0/24"]
+            subgraph GPU["🎮 GPU-зона · RTX 4060 Ti 16GB"]
+                VLLM["vLLM<br/>Qwen2.5-VL-7B-AWQ<br/>:8000<br/>VRAM ~12–13 GB"]
+            end
+            EMB["Embedding<br/>bge-m3<br/>:8004"]
+            RER["Reranker<br/>bge-reranker-v2-m3<br/>:8005"]
+            QD["Qdrant<br/>:6333 / :6334"]
+            NEO["Neo4j Community<br/>:7687 / :7474"]
+            PG["PostgreSQL<br/>:5432"]
+        end
+
+        subgraph OBS["Observability · 172.20.40.0/24"]
+            OTEL["OTel Collector<br/>:4317"]
+            JAEG["Jaeger<br/>:16686"]
+            PROM["Prometheus<br/>:9090"]
+            GRAF["Grafana<br/>:3000"]
+        end
+
+        subgraph SEC["Secrets · 172.20.50.0/24"]
+            VAULT["HashiCorp Vault<br/>:8200<br/>dev / file backend"]
+        end
+
+        VOL["💾 Persistent Volumes<br/>/var/lib/secure-graphrag/"]
+    end
+
+    U1 -->|HTTPS| LB
+    U2 -->|HTTPS| LB
+    LB -->|"proxy"| FE
+    LB -->|"proxy"| GW
+    GW -->|"JWT"| AUTH
+    GW -->|"POST /chat"| ORCH
+    ORCH -->|"guardrails"| GUARD
+    ORCH -->|"embed"| EMB
+    ORCH -->|"vector search"| QD
+    ORCH -->|"cypher"| NEO
+    ORCH -->|"rerank"| RER
+    ORCH -->|"generate"| VLLM
+    ORCH -->|"audit/sessions"| PG
+    ING -->|"NER/RE"| VLLM
+    ING -->|"embed"| EMB
+    ING -->|"upsert"| QD
+    ING -->|"MERGE"| NEO
+    ING -->|"meta"| PG
+    AUTH -.->|"LDAPS"| AD
+    ING -.->|"read docs"| FS
+    GW -.->|"secrets"| VAULT
+    ORCH -.->|"secrets"| VAULT
+    AUTH -.->|"secrets"| VAULT
+    GW -.->|"traces"| OTEL
+    ORCH -.->|"traces"| OTEL
+    OTEL -.-> JAEG
+    OTEL -.-> PROM
+    PROM -.-> GRAF
+    QD -.-> VOL
+    NEO -.-> VOL
+    PG -.-> VOL
+    NOINT -.-|"air-gap"| HOST
+
+    style NOINT fill:#fee,stroke:#c00,color:#900
+    style GPU fill:#e6f3ff,stroke:#1f6feb
+    style HOST fill:#fafafa,stroke:#666
+```
+
+### 6.2. Хосты и ресурсы (demo-профиль)
+
+| Хост | Роль | CPU | RAM | GPU | Диск | Зона |
+|---|---|---|---|---|---|---|
+| **demo-host** | Все контейнеры (Docker Compose) | 8 cores | 32 GB | **RTX 4060 Ti 16GB** | 500 GB NVMe | DMZ + Internal + Data + Obs + Secrets (через Docker networks) |
+| **AD / LDAP** | Аутентификация | — | — | — | — | Корпоративная сеть |
+| **Файловые хранилища** | Источник документов | — | — | — | — | Корпоративная сеть |
+
+> На demo-профиле все контейнеры живут на одном хосте, но **логически
+> разделены Docker-сетями** с CIDR из §6.1. Это позволяет воспроизвести
+> сегментацию сети на одном железе и показать её на демо.
+
+**Бюджет RAM (demo, ориентир):**
+
+| Компонент | RAM (idle) | RAM (peak) |
+|---|---|---|
+| vLLM (Qwen2.5-VL-7B-AWQ) | ~8 GB | ~12 GB |
+| Qdrant | ~500 MB | ~2 GB |
+| Neo4j Community | ~1 GB | ~2 GB |
+| PostgreSQL | ~200 MB | ~1 GB |
+| Orchestrator + Guardrails + Auth | ~500 MB | ~1 GB |
+| Embedding + Reranker (CPU) | ~1.5 GB | ~2 GB |
+| Frontend + Nginx + Obs | ~1 GB | ~2 GB |
+| **Итого** | **~13 GB** | **~22 GB** |
+
+### 6.3. GPU-ресурсы
+
+| Параметр | Значение |
+|---|---|
+| GPU | **NVIDIA RTX 4060 Ti 16GB** (Ada Lovelace) |
+| Драйвер | NVIDIA Driver ≥ 550, CUDA ≥ 12.4 |
+| Контейнер | `vllm/vllm-openai:latest` с `--gpus all` (или `--device nvidia.com/gpu=0`) |
+| Модель | `Qwen2.5-VL-7B-Instruct-AWQ` |
+| Квантизация | AWQ 4-bit (`--quantization awq --dtype float16`) |
+| Пик VRAM | ~12–13 GB (веса + KV Cache + визуальный энкодер) |
+| Запас | ~3–4 GB — конкурентность 1–2 запроса |
+| Ограничения | `--max-model-len 16384`, `--limit-mm-per-prompt image=2`, лимит разрешения изображения |
+| Fallback | `--cpu-offload-gb 4` при OOM на длинных контекстах |
+
+**Правила эксплуатации GPU-зоны:**
+
+- GPU **выделена только vLLM**. Embedding и Reranker на demo работают на CPU
+  (чтобы не конкурировать за VRAM). В production — отдельные GPU-реплики.
+- **Мониторинг:** `nvidia-smi` + `dcgm-exporter` → Prometheus (`GPU_MEM_USED`,
+  `GPU_UTIL`, `GPU_TEMP`).
+- **Конкурентность 1–2** — жёсткое ограничение демо (`--max-num-seqs 2`).
+- **Очередь запросов:** API Gateway возвращает 429 при превышении; в production —
+  горизонтальное масштабирование реплик vLLM.
+
+### 6.4. Балансировка нагрузки
+
+| Уровень | Механизм | Демо | Production |
+|---|---|---|---|
+| **L7 (вход)** | Nginx: TLS, rate limit, proxy к Frontend/API Gateway | ✅ 1 экземпляр | ✅ 2+ экземпляра (keepalived / VIP) |
+| **API Gateway → Orchestrator** | Nginx upstream / K8s Service | 1 реплика | N реплик Orchestrator |
+| **Orchestrator → vLLM** | OpenAI-совместимый endpoint; при N репликах — round-robin | 1 реплика | N реплик vLLM за Nginx/HAProxy |
+| **Orchestrator → Qdrant/Neo4j/PG** | Клиентские пулы соединений; read-replica для PG | single-node | реплики / кластер |
+| **Health checks** | `/healthz` на каждом сервисе; Nginx `max_fails`/`fail_timeout` | ✅ | ✅ |
+
+**Ограничения демо:** Nginx — единственная точка входа; при его падении
+платформа недоступна. Это осознанный компромисс MVP, зафиксирован в §6.9.
+
+**Production-ориентир:** Nginx (2 экземпляра, VIP), K8s Service + Ingress,
+HPA по CPU/GPU-утилизации для Orchestrator и vLLM.
+
+### 6.5. Сетевая сегментация
+
+| Зона | CIDR (demo) | Компоненты | Входящий трафик | Исходящий трафик |
+|---|---|---|---|---|
+| **Internet** | — | — | — | **❌ запрещён (air-gap)** |
+| **Корпоративная сеть** | 10.0.0.0/8 | AD, файловые хранилища, пользователи | — | — |
+| **DMZ** | 172.20.10.0/24 | Nginx, Frontend, API Gateway | HTTPS от пользователей | только в Internal / Data Plane |
+| **Control Plane** | 172.20.20.0/24 | Auth, Orchestrator, Guardrails, Ingestion | только из DMZ | в Data Plane, AD, Vault |
+| **Data Plane** | 172.20.30.0/24 | vLLM, Embedding, Reranker, Qdrant, Neo4j, PG | только из Control Plane | нет (кроме метрик в Obs) |
+| **GPU-зона** | внутри Data Plane | vLLM | только из Control Plane | нет |
+| **Observability** | 172.20.40.0/24 | OTel, Jaeger, Prometheus, Grafana | OTLP/метрики из всех зон | нет |
+| **Secrets** | 172.20.50.0/24 | Vault | только из Control Plane / DMZ | нет |
+
+**Правила файрвола (demo — Docker network isolation + iptables):**
+
+- **DMZ → Internet:** DROP (air-gap).
+- **DMZ → Data Plane:** DROP (только через Control Plane).
+- **Data Plane → Internet:** DROP.
+- **Data Plane → Control Plane:** DROP (инициация только от Control Plane).
+- **Control Plane → Data Plane:** ALLOW на конкретные порты (Qdrant 6333/6334,
+  Neo4j 7687, PG 5432, vLLM 8000, Embedding 8004, Reranker 8005).
+- **Все → Observability:** ALLOW OTLP (4317/4318).
+- **Control Plane / DMZ → Secrets:** ALLOW Vault 8200.
+
+**Air-gap:** ни одна зона не имеет маршрута в интернет. Проверка на демо:
+`curl https://example.com` из контейнера → timeout.
+
+### 6.6. Управление секретами (Vault)
+
+| Секрет | Где хранится | Кто читает | Ротация |
+|---|---|---|---|
+| JWT signing key | Vault KV (`secret/jwt`) | Auth Service, API Gateway | при компрометации |
+| DB-пароли (PG, Neo4j, Qdrant) | Vault KV (`secret/db/*`) | Control Plane | при компрометации |
+| LDAP bind password | Vault KV (`secret/ldap`) | Auth Service | по политике |
+| Checkpointer encryption key | Vault KV (`secret/checkpoint`) | Orchestrator | при компрометации |
+| TLS-сертификаты | Vault PKI (`pki/issue/demo`) | Nginx | автоматически (TTL) |
+| API-ключи внутренних сервисов | Vault KV (`secret/internal/*`) | Control Plane | по политике |
+
+**Способы доставки секретов:**
+
+- **Demo:** Vault Agent sidecar / `vault-agent` в контейнере, рендер в
+  in-memory файл или env (не в образ).
+- **Production:** Vault Agent Injector (K8s) или CSI-драйвер; секреты
+  монтируются в tmpfs, не попадают в логи.
+- **Запрещено:** секреты в `docker-compose.yml`, в `.env` в репозитории, в
+  переменных окружения образа.
+
+**Vault dev-режим:** только для демо (in-memory, root token). В production —
+Vault с file/Raft backend, auto-unseal, audit device.
+
+### 6.7. Хранилище и persistent volumes
+
+| Том | Что хранит | Размер (demo) | Backup |
+|---|---|---|---|
+| `qdrant-data` | Коллекции Qdrant | ~5–20 GB | snapshot в `/backup` |
+| `neo4j-data` | Граф (nodes, edges, indexes) | ~1–5 GB | `neo4j-admin dump` |
+| `pg-data` | `users`, `roles`, `audit_logs`, `sessions` | ~500 MB | `pg_dump` |
+| `vllm-cache` | Веса модели, HF cache | ~7 GB (AWQ) | не бэкапится (перекачивается из локального зеркала) |
+| `checkpoints` | Чекпоинты LangGraph (`SqliteSaver`) | ~100 MB | периодически |
+| `vault-data` | Vault storage (demo — in-memory) | — | production: Raft snapshot |
+
+**Правила:**
+
+- Веса модели — **из локального зеркала** (air-gap), не из HuggingFace.
+- Retention: `audit_logs` — 90 дней (demo), `checkpoints` — 7 дней.
+- Backup — на локальный NAS / второй диск, без выхода в интернет.
+
+### 6.8. Production-профиль (ориентир)
+
+| Хост | Роль | GPU | RAM | Примечание |
+|---|---|---|---|---|
+| `gpu-node-1` | vLLM (Qwen2.5-VL-32B-AWQ) | 1× A100 80GB | 64 GB | реплика 1 |
+| `gpu-node-2` | vLLM (Qwen2.5-VL-32B-AWQ) | 1× A100 80GB | 64 GB | реплика 2 |
+| `ctrl-node-1..2` | API Gateway, Auth, Orchestrator, Guardrails | — | 32 GB | 2 реплики |
+| `data-node-1` | Qdrant, Neo4j, PG | — | 64 GB | или отдельные хосты |
+| `obs-node` | OTel, Jaeger, Prometheus, Grafana | — | 32 GB | — |
+| `vault-node` | Vault (Raft) | — | 16 GB | — |
+| `lb-node-1..2` | Nginx / HAProxy (VIP) | — | 8 GB | keepalived |
+
+**Оркестрация:** Kubernetes (или Docker Swarm) + Helm-чарты в `/infra/helm/`.
+**Масштабирование:** HPA по GPU-утилизации для vLLM; Nginx round-robin между
+репликами.
+**Секреты:** Vault Agent Injector, CSI-драйвер.
+
+### 6.9. Отказоустойчивость и деградация (deployment-level)
+
+| Отказ | Влияние | Поведение |
+|---|---|---|
+| **vLLM упал** | Нет генерации | API Gateway → 503; Orchestrator retry 1–2 раза; в production — переключение на реплику |
+| **Qdrant упал** | Нет векторного поиска | Fallback на `graph_query`; в ответе пометка «векторный контекст недоступен» |
+| **Neo4j упал** | Нет графового контекста | Fallback на `vector_search`; пометка «графовый контекст недоступен» |
+| **PG упал** | Нет аудита/сессий | Запросы продолжаются (аудит буферизуется в OTel), но сессии не сохраняются |
+| **Vault недоступен** | Нет секретов | Control Plane не стартует (fail-fast); уже запущенные сервисы работают с закэшированными секретами до TTL |
+| **Nginx упал** | Платформа недоступна | Demo — единственная точка отказа; production — VIP + keepalived |
+| **GPU OOM** | Генерация падает | `--cpu-offload-gb`; снижение `--max-num-seqs`; алерт в Grafana |
+
+**Health checks:** `/healthz` на каждом сервисе; Nginx `max_fails=3`,
+`fail_timeout=30s`; Prometheus `up == 0` → алерт.
+
+---
+
+## 7. Сетевые зоны и air-gap
 
 | Зона | Компоненты | Доступ |
 |---|---|---|
@@ -517,12 +781,12 @@ JSON — retry с `temperature=0`, затем fallback на `next_action="retrie
 
 ---
 
-## 7. Разделы в наполнении
+## 8. Разделы в наполнении
 
 | Раздел | Статус | Что будет |
 |---|---|---|
 | C4 Level 3 — Component (Агент) | ✅ Готово | Memory, Planner, Tools Interface, Guardrails, RBAC Enforcer |
-| Deployment Diagram | ⏳ Planned | GPU-ресурсы, балансировка, сегментация сети, Vault |
+| Deployment Diagram | ✅ Готово | GPU-ресурсы, балансировка, сегментация сети, Vault |
 | Sequence Diagram | ⏳ Planned | Сложный запрос: Guardrails → Rerank → Agent Loop → Tools → Response |
 | ER Diagram | ⏳ Planned | Векторы, чанки, сессии, логи, RBAC |
 | Data Flow | ⏳ Planned | От ingestion до ответа (отдельная диаграмма — критерий «Не принято») |
@@ -530,7 +794,7 @@ JSON — retry с `temperature=0`, затем fallback на `next_action="retrie
 
 ---
 
-## 8. Ссылки
+## 9. Ссылки
 
 - [ADR-001: Стек](adr/0001-stack-selection.md)
 - [ADR-002: GraphRAG](adr/0002-graphrag.md)
