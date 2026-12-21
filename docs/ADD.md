@@ -761,7 +761,657 @@ Vault с file/Raft backend, auto-unseal, audit device.
 
 ---
 
-## 7. Сетевые зоны и air-gap
+## 7. Sequence Diagram
+
+> **Примечание о нотации:** Mermaid `sequenceDiagram` поддерживает `alt/opt/loop`
+> и `Note over`, но не поддерживает вложенные `alt` внутри `loop` в некоторых
+> версиях рендера. Поэтому флоу разбит на три диаграммы: основной happy path,
+> ReAct tool execution и альтернативные сценарии.
+
+### 7.1. Основной флоу (сложный запрос, Plan-and-Solve + reflect loop)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Сотрудник
+    participant FE as Frontend
+    participant GW as API Gateway
+    participant AUTH as Auth Service
+    participant ORCH as Orchestrator (LangGraph)
+    participant GIN as Guardrails (Input)
+    participant PLAN as Planner
+    participant RBAC as RBAC Enforcer
+    participant EMB as Embedding
+    participant QD as Qdrant
+    participant NEO as Neo4j
+    participant RER as Reranker
+    participant VLLM as vLLM
+    participant REF as Reflector
+    participant GOUT as Guardrails (Output)
+    participant PG as PostgreSQL
+    participant OBS as OTel / Jaeger
+
+    U->>FE: Вопрос (HTTPS)
+    FE->>GW: POST /chat (SSE) + JWT
+    GW->>AUTH: Валидация JWT
+    AUTH-->>GW: roles[], user_id
+    GW->>ORCH: AgentState {query, roles, thread_id}
+    ORCH->>OBS: span: request.start
+
+    ORCH->>GIN: Guardrails(Input)
+    GIN->>GIN: PII + prompt injection
+    GIN-->>ORCH: guardrails_input_ok = true
+
+    ORCH->>PLAN: plan(query)
+    PLAN->>VLLM: Plan-and-Solve (structured JSON)
+    VLLM-->>PLAN: {plan[], next_action: "retrieve"}
+    PLAN-->>ORCH: state.plan, state.next_action
+    ORCH->>ORCH: iteration = 1
+
+    loop Цикл retrieval (пока next_action == "retrieve" и iteration ≤ max_iterations)
+        ORCH->>RBAC: roles (из JWT, не из state)
+        RBAC-->>ORCH: Qdrant Filter(acl_tags ⊆ roles)
+
+        ORCH->>EMB: embed(query)
+        EMB-->>ORCH: q_emb
+
+        ORCH->>QD: search(q_emb, filter, top_k=20)
+        QD-->>ORCH: vector_hits (RBAC pre-filtered)
+
+        ORCH->>RBAC: roles (из JWT)
+        RBAC-->>ORCH: Cypher params
+        ORCH->>NEO: graph_query(seed_entities, max_hops=2, roles)
+        NEO-->>ORCH: graph_nodes, graph_edges (RBAC на каждом hop)
+
+        ORCH->>RER: rerank(query, context, top_n=8)
+        RER-->>ORCH: reranked_context
+
+        ORCH->>VLLM: generate(prompt + reranked_context, stream=true)
+        VLLM-->>ORCH: stream-чанки токенов
+
+        ORCH->>REF: контекст достаточен?
+        alt Контекст достаточен
+            REF-->>ORCH: next_action = "end"
+        else Нужен ещё retrieval
+            REF-->>ORCH: next_action = "retrieve"
+            ORCH->>ORCH: iteration++
+        end
+    end
+
+    ORCH->>GOUT: Guardrails(Output)
+    GOUT->>GOUT: PII + citation check (used_*_ids ⊆ allowed)
+    GOUT-->>ORCH: guardrails_output_ok = true
+
+    ORCH-->>FE: SSE: финальный чанк + citations
+    FE-->>U: Ответ + ссылки на источники
+
+    ORCH->>PG: INSERT audit_logs (user_id, roles, retrieved_ids, denied_ids, latency_ms)
+    ORCH->>OBS: span: request.end
+```
+
+**Что видно на диаграмме:**
+
+- **JWT → roles** извлекаются на API Gateway; Orchestrator получает `roles` в
+  `AgentState`, но **RBAC Enforcer на каждом шаге берёт роли из JWT** (показано
+  двумя вызовами `RBAC` с пометкой «из JWT, не из state» — ADR-004 §6).
+- **Двойной pre-filter**: Qdrant (`acl_tags ⊆ roles`) **и** Neo4j (фильтр на
+  каждом узле пути).
+- **Rerank** идёт после retrieval, до генерации.
+- **Reflect loop** — условный переход `generate → reflect → retrieve` (или
+  `end`), с жёстким `max_iterations`.
+- **Output guardrail** — до отправки финального чанка пользователю.
+
+---
+
+### 7.2. ReAct Tool Execution (ветка `tool_call`)
+
+Когда Planner решает, что нужен инструмент (например, `ocr_tool` для скана или
+`calculator` для численного вопроса), граф уходит в ветку ReAct:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant ORCH as Orchestrator (LangGraph)
+    participant PLAN as Planner
+    participant VLLM as vLLM
+    participant TOOLS as Tools Interface
+    participant RBAC as RBAC Enforcer
+    participant OCR as PaddleOCR / VLM
+    participant CALC as Calculator
+    participant GOUT as Guardrails (Output)
+
+    ORCH->>PLAN: next_action = "tool"
+    PLAN->>VLLM: Сформировать tool_calls (JSON schema)
+    VLLM-->>PLAN: {tool: "ocr_tool", args: {file_id, page}}
+    PLAN-->>ORCH: messages += tool_calls
+
+    ORCH->>TOOLS: execute(tool_call)
+    TOOLS->>TOOLS: Валидация аргументов по JSON schema
+
+    alt tool == "ocr_tool"
+        TOOLS->>RBAC: roles (из JWT) → проверка доступа к file_id
+        RBAC-->>TOOLS: allowed / denied
+        TOOLS->>OCR: extract(file_id, page)
+        OCR-->>TOOLS: text
+        TOOLS-->>ORCH: messages += tool_result
+
+    else tool == "calculator"
+        TOOLS->>CALC: eval(expression)
+        CALC-->>TOOLS: number
+        TOOLS-->>ORCH: messages += tool_result
+
+    else tool == "graph_query"
+        TOOLS->>RBAC: roles (из JWT)
+        RBAC-->>TOOLS: Cypher params
+        TOOLS->>RBAC: (Neo4j)
+        RBAC-->>TOOLS: graph_nodes, graph_edges
+        TOOLS-->>ORCH: messages += tool_result
+    end
+
+    ORCH->>VLLM: generate(messages + tool_result)
+    VLLM-->>ORCH: финальный ответ
+
+    ORCH->>GOUT: Guardrails(Output)
+    GOUT-->>ORCH: ok
+```
+
+**Что видно:**
+
+- **Tool Execution** — отдельный шаг с валидацией аргументов по JSON schema.
+- **RBAC Enforcer** вызывается **перед** инструментом, который обращается к
+  данным (`ocr_tool`, `graph_query`), а не после.
+- **ReAct-цикл**: `tool_result` возвращается в `messages`, LLM продолжает
+  генерацию. Цикл ограничен `max_iterations`.
+- **Tool Execution** не является «чёрным ящиком» — каждый вызов виден в трейсе
+  Jaeger как отдельный span.
+
+---
+
+### 7.3. Альтернативные сценарии (alt/error)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Сотрудник
+    participant GW as API Gateway
+    participant GIN as Guardrails (Input)
+    participant ORCH as Orchestrator
+    participant RBAC as RBAC Enforcer
+    participant QD as Qdrant
+    participant VLLM as vLLM
+    participant GOUT as Guardrails (Output)
+    participant PG as PostgreSQL
+
+    U->>GW: Запрос + JWT
+    GW->>GIN: Guardrails(Input)
+
+    alt Prompt injection / PII во входе
+        GIN-->>GW: blocked: prompt_injection / pii
+        GW-->>U: 400 Bad Request
+        GW->>PG: audit: blocked
+    else Вход чист
+        GIN-->>ORCH: ok
+        ORCH->>RBAC: roles (JWT)
+        RBAC->>QD: search(filter)
+        alt Все чанки отсечены RBAC (denied_ids == top_k)
+            QD-->>ORCH: []
+            ORCH->>ORCH: reflect → retry (или end при max_iterations)
+            ORCH-->>U: «Недостаточно доступных данных для ответа»
+        else Есть разрешённый контекст
+            QD-->>ORCH: vector_hits
+            ORCH->>VLLM: generate(...)
+
+            alt vLLM timeout / недоступен
+                VLLM-->>ORCH: timeout
+                ORCH-->>GW: 503 Service Unavailable
+                GW-->>U: 503
+            else Генерация успешна
+                VLLM-->>ORCH: draft
+                ORCH->>GOUT: Guardrails(Output)
+                alt Citation check failed / PII в ответе
+                    GOUT-->>ORCH: blocked: output_guardrail
+                    ORCH-->>U: «Ответ заблокирован политикой безопасности»
+                else Output ok
+                    GOUT-->>ORCH: ok
+                    ORCH-->>U: Streaming response
+                end
+            end
+        end
+    end
+
+    ORCH->>PG: INSERT audit_logs (все ветки)
+```
+
+**Что видно:**
+
+- **Guardrails (Input)** блокирует запрос до попадания в retrieval.
+- **RBAC deny** — если все чанки отсече# §7 Sequence Diagram
+
+Правильная нумерация после добавления Deployment (§6): Sequence встаёт как **§7**, «Сетевые зоны» становятся **§8**, «Разделы в наполнении» — **§9**, «Ссылки» — **§10**.
+
+Ниже — готовый раздел для `docs/ADD.md`. Он закрывает требование «Детальный флоу обработки сложного запроса (User → Guardrails → Rerank → Agent Loop → Tool Execution → Response)» и показывает оба паттерна из ADR-004: **Plan-and-Solve** (цикл retrieval) и **ReAct** (tool execution).
+
+```markdownны, Orchestrator уходит в `reflect` →
+  retry или `end`. Пользователь получает понятное сообщение, а не пустой ответ.
+- **vLLM timeout** → 503, не «зависший» запрос.
+- **Guardrails (Output)** блокирует ответ при citation check failure.
+- **Audit** пишется во всех ветках, включая блокировки.
+
+---
+
+### 7.4. Тайминги и SLA-ориентиры
+
+> **Статус:** ориентиры для demo-профиля (RTX 4060 Ti 16GB, Qwen2.5-VL-7B-AWQ,
+> конкурентность 1–2). Будут уточнены после нагрузочных замеров (Load Test
+> Report). Не являются гарантией.
+
+| Шаг | Ориентир (p95) | Комментарий |
+|---|---|---|
+| Guardrails (Input) | < 50 ms | Presidio + regex |
+| Embedding запроса | < 100 ms | bge-m3 на CPU |
+| Qdrant search (top_k=20, filter) | < 50 ms | payload-фильтр pre-filter |
+| Neo4j 2-hop (с фильтром на каждом узле) | < 150 ms | зависит от размера графа |
+| Rerank (top_n=8) | < 300 ms | cross-encoder на CPU |
+| TTFT (первый токен vLLM) | 2–5 s | 7B AWQ, длинный контекст |
+| Генерация (полный ответ) | 3–10 s | зависит от длины ответа |
+| Guardrails (Output) | < 50 ms | citation check + PII |
+| **Итого (p95, один запрос)** | **8–15 s** | без учёта повторных итераций |
+| Повторная итерация (reflect) | +3–8 s | если контекст неполный |
+
+**Что важно для Load Test Report:**
+
+- Зафиксировать **реальные** TTFT и tokens/s на 4060 Ti.
+- Показать **p95** latency при конкурентности 1 и 2.
+- Показать **max RPS** до деградации.
+- Отдельно — latency **с rerank** и **без rerank** (влияние cross-encoder).
+
+---
+
+### 7.5. Соответствие требованиям задания
+
+| Требование задания | Где на диаграмме |
+|---|---|
+| **User → Guardrails** | §7.1, шаги 6–8: `Guardrails (Input)` до Planner |
+| **Rerank** | §7.1, шаги внутри `loop`: `Reranker` после retrieval |
+| **Agent Loop** | §7.1, `loop` + `alt` в Reflector; §7.2, ReAct-цикл |
+| **Tool Execution** | §7.2: `Tools Interface` + `RBAC Enforcer` + инструменты |
+| **Response** | §7.1, шаги 30–32: `Guardrails (Output)` → SSE → User |
+| **RBAC до retrieval** | §7.1: `RBAC` вызывается до `Qdrant` и `Neo4j`; роли из JWT |
+| **Streaming** | §7.1: `VLLM` → `stream-чанки` → `SSE` → `User` |
+| **Аудит** | §7.1, §7.3: `INSERT audit_logs` во всех ветках |
+| **Деградация** | §7.3: `vLLM timeout → 503`, `RBAC deny → reflect/end` |
+
+---
+
+## 8. ER Diagram
+
+> **Примечание о нотации:** классическая ER-диаграмма описывает одну
+> реляционную БД. Наша модель **распределена по трём хранилищам**
+> (PostgreSQL, Qdrant, Neo4j). Поэтому раздел разбит на:
+> - **§8.1** — реляционное ядро (PostgreSQL), Mermaid `erDiagram`;
+> - **§8.2** — схема Qdrant (векторы и payload);
+> - **§8.3** — схема Neo4j (узлы и связи);
+> - **§8.4** — таблицы checkpointer (управляются LangGraph);
+> - **§8.5** — карта ссылок между хранилищами (какой ID что связывает);
+> - **§8.6** — правила консистентности и retention.
+
+### 8.1. Реляционное ядро (PostgreSQL)
+
+```mermaid
+erDiagram
+    USERS ||--o{ USER_ROLES : "has"
+    ROLES ||--o{ USER_ROLES : "assigned_to"
+    ROLES ||--o{ PERMISSIONS : "grants"
+    USERS ||--o{ SESSIONS : "owns"
+    USERS ||--o{ AUDIT_LOGS : "performs"
+    SESSIONS ||--o{ AUDIT_LOGS : "generates"
+    AUDIT_LOGS ||--o{ AUDIT_EVENTS : "records"
+    DOCUMENTS ||--o{ DOCUMENT_CHUNKS : "contains"
+    DOCUMENTS ||--o{ INGESTION_JOBS : "processed_by"
+    INGESTION_JOBS ||--o{ DOCUMENT_CHUNKS : "produces"
+
+    USERS {
+        uuid user_id PK
+        text username UK
+        text password_hash "bcrypt / argon2"
+        text department
+        boolean is_active
+        timestamptz created_at
+    }
+
+    ROLES {
+        uuid role_id PK
+        text name UK "employee|finance|hr|admin|viewer"
+        text description
+    }
+
+    USER_ROLES {
+        uuid user_id FK
+        uuid role_id FK
+        timestamptz granted_at
+    }
+
+    PERMISSIONS {
+        uuid permission_id PK
+        text resource_type "document|chunk|entity|concept"
+        text resource_id "doc_id|chunk_id|entity_id|concept_id"
+        uuid role_id FK
+        text acl_tag
+    }
+
+    DOCUMENTS {
+        uuid doc_id PK
+        text title
+        text source_path "SMB/NFS/SFTP/ERP/CRM"
+        text classification "public|internal|confidential|secret"
+        text owner_dept
+        text_array acl_tags "источник прав для Qdrant/Neo4j"
+        bigint checksum_sha256
+        int page_count
+        text ingestion_status "pending|processing|done|failed"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    DOCUMENT_CHUNKS {
+        uuid chunk_id PK
+        uuid doc_id FK
+        int page
+        int chunk_index
+        text text_preview "обрезанный текст для аудита"
+        vector embedding_id "ссылка на Qdrant point id"
+        text_array acl_tags "дублируется из DOCUMENTS"
+        int token_count
+    }
+
+    INGESTION_JOBS {
+        uuid job_id PK
+        uuid doc_id FK
+        text status "pending|running|done|failed"
+        text phase "parse|chunk|embed|ner|graph"
+        int chunks_created
+        int entities_extracted
+        int relations_extracted
+        text error_message
+        timestamptz started_at
+        timestamptz finished_at
+    }
+
+    SESSIONS {
+        uuid thread_id PK "= session_id (LangGraph)"
+        uuid user_id FK
+        text title
+        timestamptz created_at
+        timestamptz updated_at
+        int message_count
+        boolean is_archived
+    }
+
+    AUDIT_LOGS {
+        bigint log_id PK
+        uuid user_id FK
+        uuid thread_id FK
+        text query
+        text_array roles "роли на момент запроса"
+        text decision "allowed|blocked"
+        text blocked_reason "pii|prompt_injection|output_guardrail"
+        int iteration_count
+        int latency_ms
+        timestamptz created_at
+    }
+
+    AUDIT_EVENTS {
+        bigint event_id PK
+        bigint log_id FK
+        text resource_type "chunk|node|edge"
+        text resource_id "chunk_id|node_id"
+        text access "allowed|denied"
+        text source_store "qdrant|neo4j"
+    }
+```
+
+**Уточнение к ADR-003 §4.1:** в ADR-003 `retrieved_ids` / `denied_ids` были
+массивами в `audit_logs`. Здесь они **нормализованы в `audit_events`** — это
+позволяет отвечать на вопросы вида «кто обращался к документу X» и «сколько
+раз секретный chunk был отсечён» без сканирования массивов. ADR-003 обновляется
+ссылкой на это уточнение (обратная совместимость: `AUDIT_EVENTS` — детализация
+`AUDIT_LOGS`).
+
+**Ключевые ограничения и индексы:**
+
+| Таблица | Ограничение / индекс | Зачем |
+|---|---|---|
+| `users` | `UNIQUE(username)` | Логин |
+| `user_roles` | `PRIMARY KEY(user_id, role_id)` | Без дублей |
+| `permissions` | `UNIQUE(resource_type, resource_id, role_id, acl_tag)` | Идемпотентность |
+| `documents` | `INDEX(ingestion_status)`, `INDEX(owner_dept)`, `GIN(acl_tags)` | Фильтры ingestion и админ-поиск |
+| `document_chunks` | `UNIQUE(doc_id, chunk_index)`, `INDEX(doc_id)` | Связь с документом |
+| `sessions` | `INDEX(user_id)`, `INDEX(updated_at DESC)` | История сессий |
+| `audit_logs` | `INDEX(user_id, created_at DESC)`, `INDEX(created_at DESC)`, `GIN(roles)` | Аудит-запросы |
+| `audit_events` | `INDEX(log_id)`, `INDEX(resource_type, resource_id)`, `INDEX(access)` | «Кто обращался к X» |
+
+**Важно про `acl_tags`:** `DOCUMENTS.acl_tags` — **источник истины** для прав.
+`DOCUMENT_CHUNKS.acl_tags` — денормализованная копия (для быстрых проверок).
+Значения `acl_tags` совпадают с `ROLES.name` (соглашение: тег = имя роли).
+
+---
+
+### 8.2. Схема Qdrant (векторы и payload)
+
+Коллекция **`chunks`** — одна на все документы (фильтрация по `acl_tags` и
+`doc_id` через payload).
+
+| Поле | Тип | Описание |
+|---|---|---|
+| **point id** | UUID | = `chunk_id` (совпадает с `DOCUMENT_CHUNKS.chunk_id`) |
+| **vector** | float32[1024] | Эмбеддинг `bge-m3` (dense), distance = Cosine |
+| **payload.doc_id** | UUID | Ссылка на `DOCUMENTS.doc_id` |
+| **payload.page** | int | Страница |
+| **payload.chunk_index** | int | Порядковый номер чанка |
+| **payload.text** | string | Текст чанка (для передачи в LLM) |
+| **payload.acl_tags** | string[] | Копия `DOCUMENTS.acl_tags` — фильтр RBAC |
+| **payload.classification** | string | `public\|internal\|confidential\|secret` |
+| **payload.owner_dept** | string | Отдел-владелец |
+| **payload.created_at** | int (epoch) | Для retention / сортировки |
+| **payload.source** | string | `SMB\|NFS\|SFTP\|ERP\|CRM` |
+
+**Параметры коллекции:**
+
+```json
+{
+  "vectors": {
+    "size": 1024,
+    "distance": "Cosine"
+  },
+  "hnsw_config": {
+    "m": 16,
+    "ef_construct": 100
+  },
+  "optimizers_config": {
+    "indexing_threshold": 20000
+  }
+}
+```
+
+**Индексы payload (для быстрых pre-filter):**
+
+```json
+{
+  "acl_tags": {"type": "keyword"},
+  "doc_id": {"type": "keyword"},
+  "classification": {"type": "keyword"},
+  "owner_dept": {"type": "keyword"}
+}
+```
+
+**Семантика фильтра RBAC:** `acl_tags ⊆ user_roles` реализуется как
+`MatchAny(any=user_roles)` (пересечение ≠ ∅) — см. ADR-003 §6.
+
+**Почему `text` хранится в payload, а не только в Neo4j:** для передачи чанка в
+LLM после retrieval не нужно делать второй запрос в Neo4j — Qdrant отдаёт
+контекст целиком. Neo4j `Chunk.text` дублирует для обхода графа без Qdrant.
+
+---
+
+### 8.3. Схема Neo4j (узлы и связи)
+
+> Детальная онтология — в ADR-002 §5. Здесь — в формате модели данных.
+
+**Метки (labels):**
+
+| Label | Ключ | Свойства | Источник |
+|---|---|---|---|
+| `Document` | `doc_id` | `title`, `classification`, `owner_dept`, `acl_tags[]`, `page_count` | `DOCUMENTS` |
+| `Chunk` | `chunk_id` | `doc_id`, `page`, `text`, `acl_tags[]` | `DOCUMENT_CHUNKS` + Qdrant |
+| `Entity` | `entity_id` | `name`, `type` (`PERSON\|ORG\|EQUIPMENT\|LOCATION`), `aliases[]`, `acl_tags[]` | VLM NER/RE |
+| `Concept` | `concept_id` | `name`, `acl_tags[]` | VLM / агрегация |
+| `Role` | `name` | `description` | `ROLES` (синхронизация) |
+
+**Типы связей:**
+
+| Тип | От → К | Свойства | Назначение |
+|---|---|---|---|
+| `PART_OF` | `Chunk → Document` | — | Иерархия |
+| `MENTIONS` | `Chunk → Entity` | `confidence` | Сущность упомянута в чанке |
+| `RELATED_TO` | `Entity → Entity` | `type`, `confidence`, `source_chunk_id` | Связь сущностей |
+| `ABOUT` | `Document → Concept` | `confidence` | Тема документа |
+| `CAN_ACCESS` | `Role → Document\|Chunk\|Entity` | — | RBAC (дубль к `acl_tags`) |
+
+**Ограничения (constraints):**
+
+```cypher
+CREATE CONSTRAINT doc_id_unique IF NOT EXISTS
+FOR (d:Document) REQUIRE d.doc_id IS UNIQUE;
+
+CREATE CONSTRAINT chunk_id_unique IF NOT EXISTS
+FOR (c:Chunk) REQUIRE c.chunk_id IS UNIQUE;
+
+CREATE CONSTRAINT entity_id_unique IF NOT EXISTS
+FOR (e:Entity) REQUIRE e.entity_id IS UNIQUE;
+
+CREATE CONSTRAINT concept_id_unique IF NOT EXISTS
+FOR (k:Concept) REQUIRE k.concept_id IS UNIQUE;
+
+CREATE CONSTRAINT role_name_unique IF NOT EXISTS
+FOR (r:Role) REQUIRE r.name IS UNIQUE;
+```
+
+**Индексы:**
+
+```cypher
+CREATE INDEX entity_name_idx IF NOT EXISTS FOR (e:Entity) ON (e.name);
+CREATE INDEX entity_type_idx IF NOT EXISTS FOR (e:Entity) ON (e.type);
+CREATE INDEX document_acl_idx IF NOT EXISTS FOR (d:Document) ON (d.acl_tags);
+CREATE INDEX chunk_acl_idx IF NOT EXISTS FOR (c:Chunk) ON (c.acl_tags);
+CREATE INDEX entity_acl_idx IF NOT EXISTS FOR (e:Entity) ON (e.acl_tags);
+```
+
+**Правило RBAC:** `acl_tags` есть на **каждом** контентном узле (`Document`,
+`Chunk`, `Entity`, `Concept`). Фильтр на каждом hop пути — см. ADR-003 §6.
+
+---
+
+### 8.4. Таблицы checkpointer (управляются LangGraph)
+
+LangGraph `PostgresSaver` создаёт свои таблицы — **не наша схема**, но они
+часть модели данных. Перечислены для полноты:
+
+| Таблица | Что хранит |
+|---|---|
+| `checkpoints` | Метаданные чекпоинта: `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `type`, `checkpoint` (JSONB) |
+| `checkpoint_blobs` | Бинарные/большие поля состояния (сериализованный `AgentState`) |
+| `checkpoint_writes` | Промежуточные записи (interrupt, pending writes) |
+
+**Что попадает в чекпоинт из `AgentState`:** `messages`, `plan`, `iteration`,
+`next_action`, `vector_hits` (только `chunk_id` после очистки — см. ADR-004
+§4.3), `citations`, `used_chunk_ids`, `used_node_ids`.
+
+**Правила:**
+
+- **Шифрование:** `EncryptedSerializer` (AES, ключ из Vault) — состояние может
+  содержать текст секретных чанков.
+- **Retention:** старые чекпоинты чистятся по TTL (7 дней в demo).
+- **`thread_id` = `sessions.thread_id`** — связь 1:1.
+- **`sessions` в PostgreSQL — наш «фасад»** над чекпоинтами: список сессий
+  пользователя для UI. Сами чекпоинты — в таблицах LangGraph.
+
+---
+
+### 8.5. Карта ссылок между хранилищами
+
+| Ключ | PostgreSQL | Qdrant | Neo4j |
+|---|---|---|---|
+| **`doc_id`** | `DOCUMENTS.doc_id` (PK) | `payload.doc_id` | `Document.doc_id` (UK) |
+| **`chunk_id`** | `DOCUMENT_CHUNKS.chunk_id` (PK) | point id | `Chunk.chunk_id` (UK) |
+| **`entity_id`** | — (только аудит через `audit_events.resource_id`) | — | `Entity.entity_id` (UK) |
+| **`concept_id`** | — | — | `Concept.concept_id` (UK) |
+| **`role.name`** | `ROLES.name` | значения `payload.acl_tags` | `Role.name` + `CAN_ACCESS` |
+| **`thread_id`** | `SESSIONS.thread_id` (PK) | — | — |
+| **`user_id`** | `USERS.user_id` | — | — |
+
+**Правило целостности (cross-store):**
+
+- **`doc_id`** — мастер-ключ. Создаётся в PostgreSQL при ingestion; копируется
+  в Qdrant payload и Neo4j `Document`.
+- **`chunk_id`** — создаётся в PostgreSQL (`DOCUMENT_CHUNKS`), используется как
+  point id в Qdrant и `Chunk.chunk_id` в Neo4j.
+- **`acl_tags`** — мастер-значение в `DOCUMENTS.acl_tags`; копируется во все
+  три хранилища при индексации (см. ADR-003 §5).
+- **`role.name`** — синхронизируется из `ROLES` в Neo4j `Role` при старте
+  (idempotent `MERGE`) и при изменении ролей.
+
+---
+
+### 8.6. Консистентность, retention, миграции
+
+**Консистентность при ingestion:**
+
+1. `DOCUMENTS` (status=`pending`) → `INGESTION_JOBS` (status=`running`).
+2. Чанки → `DOCUMENT_CHUNKS` + Qdrant upsert (одна транзакция на документ, при
+   сбое — компенсация: удалить чанки документа и повторить).
+3. NER/RE → Neo4j `MERGE` (идемпотентно) + `DOCUMENTS.ingestion_status=done`.
+4. Sanity-check: `COUNT(DOCUMENT_CHUNKS WHERE doc_id=X) == Qdrant.count(filter doc_id=X) == Neo4j.count(Chunk {doc_id=X})`.
+
+**Retention:**
+
+| Данные | TTL (demo) | TTL (production) | Механизм |
+|---|---|---|---|
+| `checkpoints` (LangGraph) | 7 дней | 30 дней | cron + `DELETE` |
+| `audit_logs` | 90 дней | 1 год | cron + `DELETE` |
+| `audit_events` | 90 дней | 1 год | каскад с `audit_logs` |
+| Qdrant чанки | живут с документом | живут с документом | при удалении `DOCUMENTS` |
+| Neo4j сущности | живут с документом | живут с документом | orphan-cleanup по `source_chunk_id` |
+
+**Миграции:**
+
+- PostgreSQL — Alembic (`backend/ingestion/migrations/`).
+- Neo4j — Cypher-скрипты в `backend/ingestion/migrations/neo4j/` (idempotent).
+- Qdrant — версионирование коллекции (`chunks_v1`, `chunks_v2`) при смене
+  размерности эмбеддингов.
+- LangGraph checkpointer — миграции библиотеки, не наши.
+
+**Удаление документа:**
+
+```
+DELETE FROM documents WHERE doc_id=X
+  → каскад: document_chunks, ingestion_jobs, permissions
+  → Qdrant: delete points by payload doc_id=X
+  → Neo4j: MATCH (d:Document {doc_id:X}) DETACH DELETE d;
+           MATCH (c:Chunk {doc_id:X}) DETACH DELETE c;
+           orphan-cleanup Entity без входящих MENTIONS
+```
+
+**Бэкап:**
+
+- PostgreSQL — `pg_dump` (ежедневно).
+- Neo4j — `neo4j-admin database dump` (ежедневно).
+- Qdrant — snapshot API (ежедневно).
+- Vault — Raft snapshot (production).
+- Бэкапы — на локальный NAS, без выхода в интернет.
+
+---
+
+## 9. Сетевые зоны и air-gap
 
 | Зона | Компоненты | Доступ |
 |---|---|---|
@@ -781,7 +1431,7 @@ Vault с file/Raft backend, auto-unseal, audit device.
 
 ---
 
-## 8. Разделы в наполнении
+## 10. Разделы в наполнении
 
 | Раздел | Статус | Что будет |
 |---|---|---|
@@ -794,7 +1444,7 @@ Vault с file/Raft backend, auto-unseal, audit device.
 
 ---
 
-## 9. Ссылки
+## 11. Ссылки
 
 - [ADR-001: Стек](adr/0001-stack-selection.md)
 - [ADR-002: GraphRAG](adr/0002-graphrag.md)
