@@ -223,7 +223,8 @@ Qwen2.5-VL вызывается с JSON schema для извлечения су�
 
 ## 10. Ссылки
 
-- [ADR-001: Стек](0001-stack-selection.md)
-- [ADR-002: GraphRAG](0002-graphrag.md)
-- [ADR-004: LangGraph](0004-langgraph.md)
 - [ADD](../ADD.md)
+- [ADR-001: Стек](0001-stack-selection.md)
+- [ADR-002: GraphRAG vs vector-only](0002-graphrag.md)
+- [ADR-003: RBAC](0003-rbac.md)
+- [ADR-004: LangGraph](0004-langgraph.md)

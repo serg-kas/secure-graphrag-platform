@@ -268,7 +268,7 @@ Neo4j/Falcor/Nebula»). Cypher удобен для 1–2-hop обхода при
 ## 7. Ссылки
 
 - [ADD](../ADD.md)
-- [ADR-002: GraphRAG vs vector-only](0002-graphrag.md) (planned)
-- [ADR-003: RBAC](0003-rbac.md) (planned)
-- [ADR-004: LangGraph](0004-langgraph.md) (planned)
-- [ADR-005: Модель](0005-model.md) (planned)
+- [ADR-002: GraphRAG vs vector-only](0002-graphrag.md)
+- [ADR-003: RBAC](0003-rbac.md)
+- [ADR-004: LangGraph](0004-langgraph.md)
+- [ADR-005: Модель](0005-model.md)

@@ -389,7 +389,8 @@ state». Это недопустимо — права могут изменит�
 
 ## 11. Ссылки
 
-- [ADR-001: Стек](0001-stack-selection.md)
-- [ADR-002: GraphRAG](0002-graphrag.md)
-- [ADR-003: RBAC](0003-rbac.md)
 - [ADD](../ADD.md)
+- [ADR-001: Стек](0001-stack-selection.md)
+- [ADR-002: GraphRAG vs vector-only](0002-graphrag.md)
+- [ADR-003: RBAC](0003-rbac.md)
+- [ADR-005: Модель](0005-model.md)

@@ -305,10 +305,11 @@ LIMIT 50
 
 ## 11. Ссылки
 
-- [ADR-001: Стек](0001-stack-selection.md)
-- [ADR-003: RBAC](0003-rbac.md) (planned)
-- [ADR-004: LangGraph](0004-langgraph.md) (planned)
 - [ADD](../ADD.md)
+- [ADR-001: Стек](0001-stack-selection.md)
+- [ADR-003: RBAC](0003-rbac.md)
+- [ADR-004: LangGraph](0004-langgraph.md)
+- [ADR-005: Модель](0005-model.md)
 
 
 
