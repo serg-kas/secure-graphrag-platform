@@ -2,7 +2,7 @@
 
 | Поле | Значение |
 |---|---|
-| **Статус** | Draft (будет обновлён после замеров на демо-железе) |
+| **Статус** | Accepted |
 | **Дата** | 2026-12-18 |
 | **Автор** | Platform Engineer & AI Architect |
 | **Контекст** | Курсовой проект `secure-graphrag-platform` |
@@ -255,20 +255,11 @@ Neo4j/Falcor/Nebula»). Cypher удобен для 1–2-hop обхода при
 
 ---
 
-## 6. Что будет дополнено после замеров
-
-- [ ] Пик VRAM Qwen2.5-VL-7B-AWQ на 4060 Ti 16G (скаляр + изображение)
-- [ ] Tokens/s и p95 TTFT на демо-железе
-- [ ] Сравнение vLLM vs SGLang на нашем профиле (опционально)
-- [ ] Точность русского OCR на Dataset 1/2 (визуальная оценка)
-- [ ] Max RPS при конкурентности 1–2
-
----
-
-## 7. Ссылки
+## 6. Ссылки
 
 - [ADD](../ADD.md)
 - [ADR-002: GraphRAG vs vector-only](0002-graphrag.md)
 - [ADR-003: RBAC](0003-rbac.md)
 - [ADR-004: LangGraph](0004-langgraph.md)
 - [ADR-005: Модель](0005-model.md)
+- [Measurement Checklist](../measurements-checklist.md)

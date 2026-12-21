@@ -87,6 +87,8 @@
 
 [Диаграммы](docs/diagrams/)
 
+[Measurement Checklist](docs/measurements-checklist.md)
+
 ## Лицензия
 
 [MIT](LICENSE)

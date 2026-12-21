@@ -210,17 +210,6 @@ Qwen2.5-VL вызывается с JSON schema для извлечения су�
 
 ---
 
-## 9. Что будет дополнено после замеров
-
-- [ ] Пик VRAM Qwen2.5-VL-7B-AWQ на 4060 Ti (скаляр + изображение)
-- [ ] Success rate structured output (JSON)
-- [ ] Tokens/s и p95 TTFT на демо-железе
-- [ ] Сравнение качества русского OCR: Qwen2.5-VL-7B vs PaddleOCR на Dataset 1/2
-- [ ] Доля случаев, где сработал PaddleOCR fallback
-- [ ] Проверка `--dtype=float16` + `--quantization awq` на демо-стенде
-
----
-
 ## 10. Ссылки
 
 - [ADD](../ADD.md)
@@ -228,3 +217,4 @@ Qwen2.5-VL вызывается с JSON schema для извлечения су�
 - [ADR-002: GraphRAG vs vector-only](0002-graphrag.md)
 - [ADR-003: RBAC](0003-rbac.md)
 - [ADR-004: LangGraph](0004-langgraph.md)
+- [Measurement Checklist](../measurements-checklist.md)

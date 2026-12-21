@@ -1694,3 +1694,4 @@ flowchart TB
 - [ADR-004: LangGraph](adr/0004-langgraph.md)
 - [ADR-005: Модель](adr/0005-model.md)
 - [Диаграммы](diagrams/)
+- [Measurement Checklist](measurements-checklist.md)

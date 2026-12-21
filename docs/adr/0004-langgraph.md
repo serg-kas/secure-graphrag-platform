@@ -377,20 +377,11 @@ state». Это недопустимо — права могут изменит�
 
 ---
 
-## 10. Что будет дополнено после замеров
-
-- [ ] Среднее число итераций на запрос (демо-корпус)
-- [ ] Latency overhead чекпоинтов (`async` vs `sync`)
-- [ ] Размер чекпоинта на запрос (байты)
-- [ ] Подтверждение TC-01…TC-07
-- [ ] Проверка retention policy на демо-корпусе
-
----
-
-## 11. Ссылки
+## 10. Ссылки
 
 - [ADD](../ADD.md)
 - [ADR-001: Стек](0001-stack-selection.md)
 - [ADR-002: GraphRAG vs vector-only](0002-graphrag.md)
 - [ADR-003: RBAC](0003-rbac.md)
 - [ADR-005: Модель](0005-model.md)
+- [Measurement Checklist](../measurements-checklist.md)

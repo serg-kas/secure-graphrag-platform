@@ -293,24 +293,14 @@ LIMIT 50
 
 ---
 
-## 10. Что будет дополнено после замеров
-
-- [ ] Throughput индексации (chunks/min) на 4060 Ti
-- [ ] Доля валидных JSON-ответов VLM (success rate structured output)
-- [ ] Средний размер подграфа (узлов/рёбер) на запрос
-- [ ] Влияние rerank на latency (p95)
-- [ ] Тест RBAC 2-hop: подтверждение отсутствия утечки
-
----
-
-## 11. Ссылки
+## 10. Ссылки
 
 - [ADD](../ADD.md)
 - [ADR-001: Стек](0001-stack-selection.md)
 - [ADR-003: RBAC](0003-rbac.md)
 - [ADR-004: LangGraph](0004-langgraph.md)
 - [ADR-005: Модель](0005-model.md)
-
+- [Measurement Checklist](../measurements-checklist.md)
 
 
 
