@@ -66,6 +66,7 @@
 
 ## Структура репозитория
 
+```
 ├── infra/          # docker-compose, Vault, observability, init-скрипты БД
 │   ├── docker-compose.yml
 │   ├── postgres/init/      # схема PostgreSQL (ADD §8.1)
@@ -86,14 +87,16 @@
 │   ├── adr/
 │   └── diagrams/
 └── data/           # локальные датасеты (gitignored)
-
+```
 
 ## Быстрый старт
 
+```
 > **Статус:** инфраструктурный слой (`/infra`) готов — БД, vLLM, Vault,
 > Observability поднимаются. App-контейнеры (`orchestrator`, `frontend`,
 > `ingestion`, `guardrails`, `auth`, `api-gateway`) — в разработке, будут
 > добавлены в `docker-compose.yml` по мере реализации `/backend`.
+```
 
 ### Требования
 
