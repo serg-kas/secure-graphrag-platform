@@ -3,7 +3,11 @@
 On-premise / air-gapped infrastructure for **secure-graphrag-platform**.
 Mirrors [ADD §6](../docs/ADD.md) (Deployment) and [ADD §9](../docs/ADD.md) (Data Flow).
 
-## What's here
+> **Запуск, проверка и troubleshooting — в [главном README](../README.md#быстрый-старт).**
+> Этот файл — детали инфраструктурного слоя: версии образов, структура папки,
+> Docker-сети, известные ограничения.
+
+## Services
 
 | Service | Image | Port (localhost) | Purpose |
 |---|---|---|---|
@@ -17,85 +21,25 @@ Mirrors [ADD §6](../docs/ADD.md) (Deployment) and [ADD §9](../docs/ADD.md) (Da
 | **Prometheus** | `prom/prometheus:v3.0.0` | 9090 | Metrics |
 | **Grafana** | `grafana/grafana:11.4.0` | 3000 | Dashboards |
 
-App containers (orchestrator, guardrails, auth, ingestion, api-gateway,
-frontend) are added as they are implemented — see commented blocks in
-`docker-compose.yml`.
+App containers (`orchestrator`, `guardrails`, `auth`, `ingestion`,
+`api-gateway`, `frontend`) are added as they are implemented — see commented
+blocks in `docker-compose.yml`.
 
-## Prerequisites
+## Layout
 
-1. **Docker Engine ≥ 24** + **Docker Compose v2**.
-2. **NVIDIA driver ≥ 550**, **CUDA ≥ 12.4**, **nvidia-container-toolkit**:
-
-   ```bash
-   # Ubuntu 22.04
-   sudo apt install -y nvidia-container-toolkit
-   sudo nvidia-ctk runtime configure --runtime=docker
-   sudo systemctl restart docker
-   ```
-
-   Verify: `docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi`
-
-3. **Model weights** (air-gapped — see below).
-
-## Air-gapped model preparation
-
-The host may have **no internet**. Prepare weights on a machine that does:
-
-```bash
-# On a machine WITH internet:
-pip install -U "huggingface_hub[cli]"
-huggingface-cli download Qwen/Qwen2.5-VL-7B-Instruct-AWQ \
-    --local-dir ./models/Qwen2.5-VL-7B-Instruct-AWQ
-
-# Copy ./models/ to the air-gapped host (USB, internal share, etc.)
 ```
-
-The vLLM container loads from `/models/Qwen2.5-VL-7B-Instruct-AWQ`
-(see `docker-compose.yml`). `HF_HUB_OFFLINE=1` is set — no network calls.
-
-## First start
-
-```bash
-cp .env.example .env
-# edit .env: set passwords, VAULT_ROOT_TOKEN, JWT_SECRET
-
-docker compose up -d
-docker compose ps           # wait until all "healthy"
-```
-
-Or with Make: `make up && make ps`.
-
-First vLLM start takes **2–4 minutes** (AWQ init + model load). Healthcheck
-has `start_period: 180s`.
-
-## Verify
-
-```bash
-# Qdrant
-curl -s http://localhost:6333/healthz
-
-# Neo4j (UI)
-open http://localhost:7474   # neo4j / $NEO4J_PASSWORD
-# Constraints applied?
-docker exec sgrag-neo4j cypher-shell -u neo4j -p "$NEO4J_PASSWORD" \
-    "SHOW CONSTRAINTS;"
-
-# PostgreSQL
-docker exec sgrag-postgres psql -U sgrag -d sgrag -c "\dt"
-# Expected: users, roles, user_roles, permissions, documents,
-#           document_chunks, ingestion_jobs, sessions, audit_logs, audit_events
-
-# vLLM
-curl -s http://localhost:8000/v1/models
-
-# Jaeger UI
-open http://localhost:16686
-
-# Prometheus
-open http://localhost:9090/targets
-
-# Grafana
-open http://localhost:3000   # admin / $GRAFANA_ADMIN_PASSWORD
+infra/
+├── docker-compose.yml          # all services, networks, volumes
+├── Makefile                    # up / down / reset / pull-model / init-neo4j
+├── .env.example                # copy to .env, set passwords
+├── postgres/init/              # 001_schema.sql (ADD §8.1)
+├── neo4j/init/                 # 001_constraints.cypher (ADD §8.3)
+├── vault/config.hcl            # persistent mode (dev mode is default)
+├── observability/
+│   ├── otel-collector/config.yaml
+│   ├── prometheus/prometheus.yml
+│   └── grafana/provisioning/   # datasources + dashboards
+└── models/                     # model weights (gitignored, air-gap)
 ```
 
 ## Networks (ADD §6.5)
@@ -116,39 +60,7 @@ for scraping/receiving (prometheus + otel-collector are on both `obs` and `data`
 - **Vault dev mode** is in-memory: data lost on container restart. For persistent mode, see `vault/config.hcl`.
 - **Versions are pinned** as of late 2025 — check for updates at install time.
 - **Neo4j metrics** not scraped yet (requires enabling in `neo4j.conf`).
-- **Grafana dashboards** empty until first measurements (see `docs/measurements-checklist.md`).
+- **Grafana dashboards** empty until first measurements (see [docs/measurements-checklist.md](../docs/measurements-checklist.md)).
 - **GPU OOM**: if vLLM fails to start, lower `--gpu-memory-utilization` to `0.80` or add `--cpu-offload-gb 4`.
+- **`neo4j-init` is one-shot**: if it fails, re-run `make init-neo4j` after Neo4j is healthy.
 
-## Troubleshooting
-
-| Symptom | Fix |
-|---|---|
-| `vllm` unhealthy after 3 min | Check `docker logs sgrag-vllm`; OOM → reduce `--gpu-memory-utilization`; model path wrong → check `./models/` |
-| `neo4j-init` failed | Re-run `make init-neo4j` after neo4j is healthy |
-| Port already in use | Edit `docker-compose.yml` port mappings (127.0.0.1 only) |
-| `nvidia-smi` inside vllm fails | nvidia-container-toolkit not configured — see Prerequisites |
-
-
----
-
-## Как запустить
-
-```bash
-cd infra
-cp .env.example .env
-# отредактировать .env (пароли)
-
-# 1. Подготовить веса (на машине с интернетом)
-make pull-model
-# скопировать ./models/ на air-gapped хост
-
-# 2. Поднять стек
-make up
-make ps        # ждать "healthy"
-
-# 3. Проверить
-curl -s http://localhost:6333/healthz          # Qdrant
-curl -s http://localhost:8000/v1/models        # vLLM
-docker exec sgrag-postgres psql -U sgrag -d sgrag -c "\dt"
-docker exec sgrag-neo4j cypher-shell -u neo4j -p "$NEO4J_PASSWORD" "SHOW CONSTRAINTS;"
-```
