@@ -3,6 +3,8 @@
 On-premise / air-gapped infrastructure for **secure-graphrag-platform**.
 Mirrors [ADD §6](../docs/ADD.md) (Deployment) and [ADD §9](../docs/ADD.md) (Data Flow).
 
+> **Быстрый старт и проверка — в [QUICKSTART.md](QUICKSTART.md).**
+
 > **Запуск, проверка и troubleshooting — в [главном README](../README.md#быстрый-старт).**
 > Этот файл — детали инфраструктурного слоя: версии образов, структура папки,
 > Docker-сети, известные ограничения.
