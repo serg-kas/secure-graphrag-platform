@@ -1,7 +1,6 @@
 # Quick Start — Infrastructure
 
-Краткое руководство по запуску и проверке инфраструктурного слоя
-**secure-graphrag-platform**.
+Краткое руководство по запуску и проверке инфраструктурного слоя **secure-graphrag-platform**.
 
 > Полная документация — в [главном README](../README.md) и [infra/README.md](README.md).
 > Этот файл — только последовательность действий и ожидаемый результат.
@@ -26,6 +25,13 @@ docker compose version
 # Ожидаемо: Docker Compose version v2.x.x
 ```
 
+Или одной командой:
+
+```bash
+cd secure-graphrag-platform/infra
+make check-gpu
+```
+
 **Если п.2 падает** — установить `nvidia-container-toolkit`:
 
 ```bash
@@ -34,7 +40,10 @@ sudo nvidia-ctk runtime configure --runtime=docker
 sudo systemctl restart docker
 ```
 
-Повторить п.2 — должно работать.
+Повторить `make check-gpu` — должно быть `✅ GPU visible to Docker`.
+
+> **Нет NVIDIA GPU?** См. раздел [«Без NVIDIA GPU (частичная проверка)»](#без-nvidia-gpu-частичная-проверка).
+> Это режим только для проверки инфраструктуры, **не для демо**.
 
 ---
 
@@ -47,10 +56,9 @@ cd secure-graphrag-platform/infra
 make pull-model
 # → ./models/Qwen2.5-VL-7B-Instruct-AWQ/
 
-# 2. Конфиг
-cp .env.example .env
-# отредактировать .env: POSTGRES_PASSWORD, NEO4J_PASSWORD, VAULT_ROOT_TOKEN,
-#                        JWT_SECRET, GRAFANA_ADMIN_PASSWORD
+# 2. Конфиг — сгенерировать .env с криптостойкими паролями
+./scripts/gen-env.sh
+set -a; source .env; set +a
 
 # 3. Поднять
 make up
@@ -67,6 +75,9 @@ make ps
 ---
 
 ## Проверка (7 команд — все должны пройти)
+
+> Команды ниже используют `$NEO4J_PASSWORD` и `$VAULT_ROOT_TOKEN`.
+> Если они пустые — выполните `set -a; source .env; set +a` из папки `infra/`.
 
 ### 1. Qdrant
 
@@ -141,6 +152,67 @@ docker exec sgrag-qdrant sh -c 'wget -T 3 -qO- https://example.com || echo "AIR-
 
 ---
 
+## Без NVIDIA GPU (частичная проверка)
+
+> ⚠️ **Это НЕ демо-режим.** vLLM не запускается, агент и frontend
+> отсутствуют. Режим нужен только чтобы проверить, что БД, Vault,
+> observability и air-gap настроены корректно — например, на машине без GPU.
+
+### Что упадёт
+
+| Шаг | Ошибка |
+|---|---|
+| `make check-gpu` | `nvidia-smi failed` / `Docker cannot see GPU` |
+| `make up` | ненулевой код + ошибка по `vllm`; остальные сервисы стартуют |
+| Проверки 4 и 5 (vLLM) | `Connection refused` на `localhost:8000` |
+
+### Запуск без GPU
+
+```bash
+cd secure-graphrag-platform/infra
+
+# .env
+./scripts/gen-env.sh
+set -a; source .env; set +a
+
+# Поднять всё, кроме vLLM
+make up-no-gpu
+make ps
+```
+
+`make up-no-gpu` поднимает: `qdrant`, `neo4j`, `neo4j-init`, `postgres`,
+`vault`, `otel-collector`, `jaeger`, `prometheus`, `grafana`.
+
+В `make ps` **не должно быть `sgrag-vllm`** — это норма.
+
+### Что проверять
+
+| # | Проверка | Ожидаемо |
+|---|---|---|
+| 1 | Qdrant `/healthz` | ✅ `healthz check passed` |
+| 2 | Neo4j `SHOW CONSTRAINTS` | ✅ 5 constraints |
+| 3 | PostgreSQL `\dt` | ✅ 10 таблиц |
+| 4 | vLLM `/v1/models` | ⏭ **пропустить** (нет GPU) |
+| 5 | vLLM генерация | ⏭ **пропустить** (нет GPU) |
+| 6 | Vault `/v1/sys/health` | ✅ `{"initialized":true,...}` |
+| 7 | Jaeger / Grafana / Prometheus | ✅ 200 / 302 / 302 |
+| — | air-gap (`docker exec sgrag-qdrant ...`) | ✅ `AIR-GAP OK` |
+
+Пройдено должно быть **5 из 7** (проверки 1, 2, 3, 6, 7) + air-gap.
+
+### Что это доказывает
+
+- БД-схемы (PostgreSQL, Neo4j, Qdrant) применяются корректно.
+- Vault работает, секреты доступны.
+- Observability-стек (OTel, Jaeger, Prometheus, Grafana) поднимается.
+- Docker-сети (`dmz`, `control`, `data`, `obs`, `secrets`) изолированы, air-gap соблюдён.
+
+### Что это НЕ доказывает
+
+- Работу vLLM, Qwen2.5-VL, агента, retrieval, RBAC-фильтров, guardrails — это проверяется только на машине с NVIDIA GPU (или в полном демо).
+
+---
+
 ## Известные особенности (это норма)
 
 | Что | Ожидаемо |
@@ -164,6 +236,9 @@ docker logs sgrag-postgres --tail=50
 # Перезапустить один сервис
 docker compose restart vllm
 
+# Проверить GPU
+make check-gpu
+
 # Полный сброс (удалит volumes и веса — DESTRUCTIVE)
 make reset
 ```
@@ -173,8 +248,9 @@ make reset
 | `vllm` unhealthy > 5 мин | OOM или модель не найдена | `docker logs sgrag-vllm`; снизить `--gpu-memory-utilization` до `0.80`; проверить `./models/` |
 | `neo4j-init` failed | Neo4j ещё не был готов | `make init-neo4j` (после `healthy` у neo4j) |
 | Порт занят | Что-то слушает 5432/8000/etc | `sudo lsof -i :8000`; правки в `docker-compose.yml` |
-| `nvidia-smi` внутри vLLM не работает | toolkit не настроен | см. «Предварительно» п.2 |
+| `nvidia-smi` внутри vLLM не работает | toolkit не настроен | см. «Предварительно» п.2 / `make check-gpu` |
 | Vault потерял секреты | Dev mode in-memory | Пересоздать секреты или перейти на persistent (`vault/config.hcl`) |
+| `make up` падает на `vllm` | Нет GPU | Это ожидаемо без NVIDIA — см. «Без NVIDIA GPU» |
 
 ---
 
@@ -189,7 +265,7 @@ make reset     # остановить + удалить volumes + веса (DESTR
 
 ## Итого
 
-- **5 команд** на запуск.
+- **5 команд** на запуск (полный стек, с GPU).
 - **7 проверок** — все должны пройти.
-- Если все 7 прошли — инфраструктура развёрнута корректно.
-
+- **Без GPU**: `make up-no-gpu` + 5 проверок из 7 (пропустить vLLM) + air-gap.
+- Если все проверки прошли — инфраструктура развёрнута корректно.

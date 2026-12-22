@@ -57,6 +57,18 @@ infra/
 Data plane is **not** reachable from DMZ. Observability reaches data plane
 for scraping/receiving (prometheus + otel-collector are on both `obs` and `data`).
 
+## `.env` generation
+
+```bash
+./scripts/gen-env.sh              # create .env with strong random passwords
+./scripts/gen-env.sh --print      # preview without writing
+./scripts/gen-env.sh --force      # overwrite existing .env
+```
+gen-env.sh uses openssl rand for all secrets, writes infra/.env with
+chmod 600, and refuses to overwrite an existing file without --force.
+Demo secrets only. In production — Vault (ADD §6.6).
+
+
 ## Known caveats
 
 - **Vault dev mode** is in-memory: data lost on container restart. For persistent mode, see `vault/config.hcl`.
