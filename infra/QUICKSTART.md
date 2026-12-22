@@ -57,6 +57,7 @@ make pull-model
 # → ./models/Qwen2.5-VL-7B-Instruct-AWQ/
 
 # 2. Конфиг — сгенерировать .env с криптостойкими паролями
+chmod +x scripts/gen-env.sh
 ./scripts/gen-env.sh
 set -a; source .env; set +a
 
@@ -142,13 +143,20 @@ curl -sI http://localhost:9090  | head -1   # Prometheus → HTTP/1.1 302
 
 ---
 
-## Опционально: проверить air-gap
+## Air-gap: как это проверяется
 
-```bash
-docker exec sgrag-qdrant sh -c 'wget -T 3 -qO- https://example.com || echo "AIR-GAP OK"'
-```
+> **Air-gap — свойство окружения развёртывания (сегмент сети + хост), а не
+> контейнера.** Docker-контейнеры по умолчанию наследуют сетевой доступ хоста
+> через NAT. Поэтому команда `docker exec ... wget https://example.com`
+> проверяет **наличие интернета на хосте**, а не изоляцию платформы.
 
-Ожидаемо: `AIR-GAP OK` (нет выхода в интернет из контейнера).
+### Что считается корректной проверкой air-gap
+
+1. **На изолированном хосте (production / демо в закрытом контуре):**
+   ```bash
+   # С хоста — должно быть недоступно
+   curl -sS --max-time 3 https://example.com && echo "INTERNET" || echo "AIR-GAP OK"
+   # → AIR-GAP OK (нет default route / firewall DROP)
 
 ---
 
@@ -172,6 +180,7 @@ docker exec sgrag-qdrant sh -c 'wget -T 3 -qO- https://example.com || echo "AIR-
 cd secure-graphrag-platform/infra
 
 # .env
+chmod +x scripts/gen-env.sh
 ./scripts/gen-env.sh
 set -a; source .env; set +a
 
