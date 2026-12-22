@@ -13,6 +13,7 @@
 - [Аппаратные профили](#аппаратные-профили)
 - [Структура репозитория](#структура-репозитория)
 - [Быстрый старт](#быстрый-старт)
+- [Что дальше](#что-дальше)
 - [Документация](#документация)
 - [Лицензия](#лицензия)
 
@@ -31,22 +32,36 @@
 ## Архитектура
 
 Полная архитектурная документация — в [`docs/ADD.md`](docs/ADD.md).
+Ключевые решения зафиксированы в ADR:
 
-- C4 Level 1 (Context), Level 2 (Container), Level 3 (Component)
-- Deployment Diagram (сегментация сети, GPU, Vault)
-- Sequence Diagram (сложный запрос: Guardrails → Rerank → Agent Loop → Tools → Response)
-- ER Diagram (векторы, чанки, сессии, логи, RBAC)
-- Data Flow
+| ADR | Решение |
+|---|---|
+| [ADR-001](docs/adr/0001-stack-selection.md) | Выбор стека (vLLM, Qdrant, Neo4j, LangGraph) |
+| [ADR-002](docs/adr/0002-graphrag.md) | GraphRAG vs vector-only |
+| [ADR-003](docs/adr/0003-rbac.md) | RBAC: payload-теги + `CAN_ACCESS` |
+| [ADR-004](docs/adr/0004-langgraph.md) | LangGraph: состояния, циклы, checkpointer |
+| [ADR-005](docs/adr/0005-model.md) | Модель: Qwen2.5-VL vs текстовая LLM + OCR |
 
-Диаграммы — в [`docs/diagrams/`](docs/diagrams/).
+Разделы ADD:
+- §3 C4 Level 1 (Context), §4 Level 2 (Container), §5 Level 3 (Component)
+- §6 Deployment Diagram (сегментация сети, GPU, Vault)
+- §7 Sequence Diagram (сложный запрос: Guardrails → Rerank → Agent Loop → Tools → Response)
+- §8 ER Diagram (векторы, чанки, сессии, логи, RBAC)
+- §9 Data Flow
+
+Все диаграммы — inline в [`docs/ADD.md`](docs/ADD.md) в формате Mermaid.
 
 ## Технологический стек
+
+> Обоснование выбора и trade-off — в [ADR-001](docs/adr/0001-stack-selection.md).
+> Модель — [ADR-005](docs/adr/0005-model.md). GraphRAG — [ADR-002](docs/adr/0002-graphrag.md).
+> RBAC — [ADR-003](docs/adr/0003-rbac.md). LangGraph — [ADR-004](docs/adr/0004-langgraph.md).
 
 | Слой | Компонент | Обоснование |
 |---|---|---|
 | LLM Serving | vLLM + AWQ | PagedAttention, continuous batching, нативная поддержка VLM |
 | Модель | Qwen2.5-VL-7B-Instruct-AWQ | Мультимодальность, русский OCR, помещается в 16 ГБ VRAM |
-| Embeddings | intfloat/multilingual-e5-large (или bge-m3) | Русский язык, on-prem |
+| Embeddings | bge-m3 | Русский, dense+sparse, контекст 8K, on-prem |
 | Vector DB | Qdrant | Payload-фильтры для RBAC |
 | Graph DB | Neo4j Community | Cypher, визуализация в браузере для демо |
 | Orchestration | LangGraph | Stateful-агенты, checkpointer, условные переходы |
@@ -62,11 +77,15 @@
 | **Демо / MVP** | RTX 4060 Ti 16GB | Qwen2.5-VL-7B-Instruct-AWQ | Проверка функциональности end-to-end |
 | **Production (ориентир)** | 2× A100 80GB / H100 80GB | Qwen2.5-VL-32B/72B-AWQ | Целевое масштабирование |
 
-Детали и trade-off — в [`docs/adr/0001-stack-selection.md`](docs/adr/0001-stack-selection.md).
+Детали и trade-off — в [ADR-001 §3](docs/adr/0001-stack-selection.md#3-аппаратные-профили).
 
 ## Структура репозитория
 
 ```
+.
+├── README.md
+├── LICENSE
+├── .gitignore
 ├── infra/          # docker-compose, Vault, observability, init-скрипты БД
 │   ├── docker-compose.yml
 │   ├── postgres/init/      # схема PostgreSQL (ADD §8.1)
@@ -90,13 +109,6 @@
 ```
 
 ## Быстрый старт
-
-```
-> **Статус:** инфраструктурный слой (`/infra`) готов — БД, vLLM, Vault,
-> Observability поднимаются. App-контейнеры (`orchestrator`, `frontend`,
-> `ingestion`, `guardrails`, `auth`, `api-gateway`) — в разработке, будут
-> добавлены в `docker-compose.yml` по мере реализации `/backend`.
-```
 
 ### Требования
 
@@ -154,11 +166,12 @@ GRAFANA_ADMIN_PASSWORD=<пароль>
 ```
 
 > `.env` в `.gitignore` — не коммитится. В production секреты — только из Vault
-> (см. [ADD §6.6](docs/ADD.md)), `.env` — для demo-профиля.
+> (см. [ADD §6.6](docs/ADD.md#66-управление-секретами-vault)), `.env` — для demo-профиля.
 
 ### 3. Запуск стека
 
 ```bash
+make help      # список всех команд
 make up        # docker compose up -d
 make ps        # ждать, пока все сервисы "healthy"
 ```
@@ -195,13 +208,13 @@ open http://localhost:3000    # Grafana (admin / $GRAFANA_ADMIN_PASSWORD)
 | Сервис | URL (localhost) | Статус |
 |---|---|---|
 | Qdrant | http://localhost:6333 | ✅ работает |
-| Neo4j Browser | http://localhost:7474 | ✅ работает |
-| PostgreSQL | `localhost:5432` | ✅ работает |
+| Neo4j Browser | http://localhost:7474 | ✅ работает (`neo4j` / `$NEO4J_PASSWORD`) |
+| PostgreSQL | `localhost:5432` | ✅ работает (`sgrag` / `$POSTGRES_PASSWORD`) |
 | vLLM | http://localhost:8000 | ✅ работает |
-| Vault (dev) | http://localhost:8200 | ✅ работает |
+| Vault (dev) | http://localhost:8200 | ✅ работает (token: `$VAULT_ROOT_TOKEN`) |
 | Jaeger UI | http://localhost:16686 | ✅ работает |
 | Prometheus | http://localhost:9090 | ✅ работает |
-| Grafana | http://localhost:3000 | ✅ работает |
+| Grafana | http://localhost:3000 | ✅ работает (`admin` / `$GRAFANA_ADMIN_PASSWORD`) |
 | Orchestrator / API Gateway | — | ⏳ в разработке |
 | Frontend | — | ⏳ в разработке |
 
@@ -225,6 +238,14 @@ make reset     # остановить + удалить volumes + веса (DESTR
 > Подробности по инфраструктуре — в [`infra/README.md`](infra/README.md).
 > Чек-лист замеров после запуска — в
 > [`docs/measurements-checklist.md`](docs/measurements-checklist.md) (MC-01…MC-04).
+
+---
+
+## Что дальше
+
+После запуска инфраструктуры:
+- Замеры — [Measurement Checklist](docs/measurements-checklist.md) (MC-01…MC-04)
+- Реализация `/backend` — в разработке
 
 ---
 
