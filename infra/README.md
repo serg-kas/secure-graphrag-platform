@@ -152,3 +152,14 @@ curl -s http://localhost:8000/v1/models        # vLLM
 docker exec sgrag-postgres psql -U sgrag -d sgrag -c "\dt"
 docker exec sgrag-neo4j cypher-shell -u neo4j -p "$NEO4J_PASSWORD" "SHOW CONSTRAINTS;"
 ```
+
+---
+
+## Что важно отметить
+
+- **vLLM на 4060 Ti**: `--dtype float16` обязателен с `--quantization awq` (ADR-005 §5). `--max-num-seqs 2` — конкурентность демо. `start_period: 180s` — модель грузится 2–4 минуты.
+- **Air-gap**: `HF_HUB_OFFLINE=1` + `TRANSFORMERS_OFFLINE=1` + `--model /models/...` — никаких сетевых обращений. Веса готовятся на машине с интернетом (`make pull-model`) и переносятся.
+- **Сети** — ровно из ADD §6.5 (`dmz`, `control`, `data`, `obs`, `secrets`). Prometheus и OTel Collector подключены к `obs` + `data`, чтобы скрейпить vLLM/Qdrant — это имитация правила «Observability ← Data Plane: ALLOW» из §6.5.
+- **neo4j-init** — одноразовый сервис, применяет constraints после `service_healthy`. Если упал — `make init-neo4j`.
+- **Vault dev mode** — in-memory (потеря при рестарте). Для persistent — `vault/config.hcl` и смена `command:`. Для MVP демо это ок и задокументировано в ADD §6.6.
+- **App-контейнеры** — закомментированы с `TODO`. Добавим, когда будет код: `auth`, `orchestrator`, `guardrails`, `ingestion`, `api-gateway`, `frontend`.
