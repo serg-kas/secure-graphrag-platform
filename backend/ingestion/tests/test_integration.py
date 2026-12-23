@@ -11,7 +11,6 @@ from uuid import uuid4
 
 # import fitz
 import pymupdf as fitz
-
 import pytest
 
 from ingestion.embedder import HashEmbedder
