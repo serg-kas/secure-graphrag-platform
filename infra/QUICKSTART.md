@@ -138,7 +138,7 @@ curl -s -H "X-Vault-Token: $VAULT_ROOT_TOKEN" http://localhost:8200/v1/sys/healt
 ```bash
 curl -sI http://localhost:16686 | head -1   # Jaeger     → HTTP/1.1 200
 curl -sI http://localhost:3000  | head -1   # Grafana    → HTTP/1.1 302
-curl -sI http://localhost:9090  | head -1   # Prometheus → HTTP/1.1 302
+curl -sI http://localhost:9090/-/healthy | head -1   # Prometheus → HTTP/1.1 200 OK
 ```
 
 ---
@@ -147,16 +147,32 @@ curl -sI http://localhost:9090  | head -1   # Prometheus → HTTP/1.1 302
 
 > **Air-gap — свойство окружения развёртывания (сегмент сети + хост), а не
 > контейнера.** Docker-контейнеры по умолчанию наследуют сетевой доступ хоста
-> через NAT. Поэтому команда `docker exec ... wget https://example.com`
-> проверяет **наличие интернета на хосте**, а не изоляцию платформы.
+> через NAT. Поэтому `docker exec ... wget https://example.com` проверяет
+> **наличие интернета на хосте**, а не изоляцию платформы.
 
-### Что считается корректной проверкой air-gap
+### На изолированном хосте (production / демо в закрытом контуре)
 
-1. **На изолированном хосте (production / демо в закрытом контуре):**
-   ```bash
-   # С хоста — должно быть недоступно
-   curl -sS --max-time 3 https://example.com && echo "INTERNET" || echo "AIR-GAP OK"
-   # → AIR-GAP OK (нет default route / firewall DROP)
+```bash
+# С хоста — должно быть недоступно
+curl -sS --max-time 3 https://example.com >/dev/null && echo "INTERNET" || echo "AIR-GAP OK"
+# → AIR-GAP OK (нет default route / firewall DROP)
+```
+
+### На машине с интернетом
+
+Проверка air-gap **невозможна** — хост имеет интернет, контейнеры его наследуют.
+Это нормально для dev-стенда. Air-gap подтверждается документально и кодом:
+
+- `HF_HUB_OFFLINE=1` + `TRANSFORMERS_OFFLINE=1` в vLLM (веса из локального зеркала)
+- `--model /models/...` — никаких обращений к HuggingFace
+- Отсутствие внешних API в коде (проверяется ревью)
+
+### Что НЕ является проверкой air-gap
+
+- `docker exec sgrag-qdrant sh -c 'wget ... || echo "AIR-GAP OK"'` — в образе
+  Qdrant нет `wget`, выведет `AIR-GAP OK` из-за `wget: not found`.
+- `docker exec sgrag-prometheus sh -c 'wget https://example.com'` на машине с
+  интернетом — покажет `INTERNET ACCESSIBLE`, потому что хост имеет интернет.
 
 ---
 
@@ -205,7 +221,6 @@ make ps
 | 5 | vLLM генерация | ⏭ **пропустить** (нет GPU) |
 | 6 | Vault `/v1/sys/health` | ✅ `{"initialized":true,...}` |
 | 7 | Jaeger / Grafana / Prometheus | ✅ 200 / 302 / 302 |
-| — | air-gap (`docker exec sgrag-qdrant ...`) | ✅ `AIR-GAP OK` |
 
 Пройдено должно быть **5 из 7** (проверки 1, 2, 3, 6, 7) + air-gap.
 
@@ -214,7 +229,8 @@ make ps
 - БД-схемы (PostgreSQL, Neo4j, Qdrant) применяются корректно.
 - Vault работает, секреты доступны.
 - Observability-стек (OTel, Jaeger, Prometheus, Grafana) поднимается.
-- Docker-сети (`dmz`, `control`, `data`, `obs`, `secrets`) изолированы, air-gap соблюдён.
+- Docker-сети настроены согласно ADD §6.5 (`dmz`, `control`, `data`, `obs`, `secrets`).
+  Air-gap обеспечивается на уровне хоста/сегмента сети, не Docker-сетей.
 
 ### Что это НЕ доказывает
 
@@ -231,7 +247,7 @@ make ps
 | Grafana пустая | Дашборды появятся после первых замеров (MC-01…MC-04) |
 | Первый старт vLLM 2–4 мин | `start_period: 180s` в healthcheck |
 | Neo4j metrics не скрейпятся | Требует включения в `neo4j.conf`, отложено |
-
+| Neo4j healthcheck | `wget`, не `curl`/`cypher-shell` (curl нет в образе, cypher-shell не успевает в timeout) |
 ---
 
 ## Если что-то упало

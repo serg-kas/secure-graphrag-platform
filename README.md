@@ -164,6 +164,8 @@ VAULT_ROOT_TOKEN=<dev-токен>
 JWT_SECRET=<секрет-подписи>
 GRAFANA_ADMIN_PASSWORD=<пароль>
 ```
+или сгенерируйте пароли утилитой gen-env.sh
+(см. [QUICKSTART.md](infra/QUICKSTART.md))
 
 > `.env` в `.gitignore` — не коммитится. В production секреты — только из Vault
 > (см. [ADD §6.6](docs/ADD.md#66-управление-секретами-vault)), `.env` — для demo-профиля.
