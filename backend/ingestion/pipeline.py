@@ -8,13 +8,13 @@ from pathlib import Path
 
 from ingestion.acl import normalize_acl, validate_acl
 from ingestion.chunker import chunk_pages
-from ingestion.embedder import Embedder, HashEmbedder, HttpEmbedder
 from ingestion.extractor import Entity, extract_entities_rule_based
 from ingestion.parsers.pdf import parse_pdf
 from ingestion.writers import neo4j as neo4j_writer
 from ingestion.writers import postgres as pg_writer
 from ingestion.writers import qdrant as qdrant_writer
 from shared.config import Settings
+from shared.embedder import Embedder, make_embedder
 from shared.logging import get_logger
 
 _log = get_logger(__name__)
@@ -33,22 +33,6 @@ class IngestResult:
 
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _make_embedder(settings: Settings) -> Embedder:
-    """Try HTTP embedder, fall back to hash if unreachable."""
-    try:
-        http_embedder = HttpEmbedder(
-            url=settings.embedding_url,
-            model="bge-m3",
-            dim=settings.qdrant_vector_size,
-            timeout=5.0,
-        )
-        http_embedder.embed(["probe"])
-        return http_embedder
-    except Exception as exc:  # noqa: BLE001
-        _log.warning("HTTP embedder unavailable (%s) — using HashEmbedder", exc)
-        return HashEmbedder(dim=settings.qdrant_vector_size)
 
 
 def ingest_document(
@@ -79,7 +63,7 @@ def ingest_document(
     chunks = chunk_pages(pages, doc_id=doc_id, acl_tags=tags)
 
     # 3. embed
-    emb = embedder or _make_embedder(settings)
+    emb = embedder or make_embedder(settings)
     vectors = emb.embed([c.text for c in chunks]) if chunks else []
 
     # 4. extract entities (rule-based)
