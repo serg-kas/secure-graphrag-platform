@@ -49,7 +49,7 @@ CREATE TABLE documents (
                       CHECK (classification IN ('public','internal','confidential','secret')),
     owner_dept        TEXT,
     acl_tags          TEXT[] NOT NULL DEFAULT '{}',
-    checksum_sha256   BIGINT,
+    checksum_sha256   TEXT,
     page_count        INT,
     ingestion_status  TEXT NOT NULL DEFAULT 'pending'
                       CHECK (ingestion_status IN ('pending','processing','done','failed')),

@@ -74,6 +74,7 @@ packages = ["shared", "rbac", "ingestion", "guardrails", "orchestrator", "api"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["shared", "rbac", "ingestion", "guardrails", "orchestrator", "api"]
+markers = ["integration: tests that require running infra services (postgres, qdrant, neo4j)"]
 
 [build-system]
 requires = ["setuptools>=68"]
