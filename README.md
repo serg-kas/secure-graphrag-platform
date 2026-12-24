@@ -251,7 +251,6 @@ make reset     # остановить + удалить volumes + веса (DESTR
 
 После запуска инфраструктуры:
 - Замеры — [Measurement Checklist](docs/measurements-checklist.md) (MC-01…MC-04)
-- Реализация `/backend` — в разработке
 
 ---
 
