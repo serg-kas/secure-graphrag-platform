@@ -24,6 +24,13 @@ setup_tracing("sgrag-api")
 _log = get_logger(__name__)
 settings = get_settings()
 
+if not settings.jwt_secret:
+    raise RuntimeError(
+        "JWT_SECRET is not set. Generate one: `openssl rand -hex 32`, "
+        "then `export JWT_SECRET=...` (or add to .env)."
+    )
+
+
 app = FastAPI(title="secure-graphrag-platform API", version="0.1.0")
 
 app.add_middleware(
