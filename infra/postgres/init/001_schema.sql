@@ -107,14 +107,26 @@ CREATE INDEX sessions_updated_idx ON sessions(updated_at DESC);
 -- AUDIT
 -- =========================================================================
 
+--CREATE TABLE audit_logs (
+--    log_id         BIGSERIAL PRIMARY KEY,
+--    user_id        UUID REFERENCES users(user_id) ON DELETE SET NULL,
+--    thread_id      UUID REFERENCES sessions(thread_id) ON DELETE SET NULL,
+--    query          TEXT,               -- PII-masked / normalized
+--    roles          TEXT[] NOT NULL DEFAULT '{}',
+--    decision       TEXT NOT NULL CHECK (decision IN ('allowed','blocked')),
+--    blocked_reason TEXT,               -- pii | prompt_injection | output_guardrail
+--    iteration_count INT,
+--    latency_ms     INT,
+--    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+--);
 CREATE TABLE audit_logs (
     log_id         BIGSERIAL PRIMARY KEY,
-    user_id        UUID REFERENCES users(user_id) ON DELETE SET NULL,
-    thread_id      UUID REFERENCES sessions(thread_id) ON DELETE SET NULL,
+    user_id        UUID,               -- no FK: stub users may not exist in users
+    thread_id      UUID,               -- no FK: thread may not be persisted in sessions
     query          TEXT,               -- PII-masked / normalized
     roles          TEXT[] NOT NULL DEFAULT '{}',
     decision       TEXT NOT NULL CHECK (decision IN ('allowed','blocked')),
-    blocked_reason TEXT,               -- pii | prompt_injection | output_guardrail
+    blocked_reason TEXT,               -- pii | prompt_injection | output_guardrail | rbac_denied_all
     iteration_count INT,
     latency_ms     INT,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now()

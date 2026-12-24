@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -11,6 +12,7 @@ from guardrails import (
     mask_pii,
     validate_citations,
 )
+from orchestrator.audit import write_audit
 from orchestrator.llm import make_llm
 from orchestrator.reranker import SimpleReranker
 from orchestrator.retriever import graph_expand, vector_search
@@ -167,3 +169,44 @@ def guard_out_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         "output_blocked_reason": "",
         "answer": masked,
     }
+
+
+# ---------------------------------------------------------------------------
+# audit: write audit_logs + audit_events (ADR-003 §6, ADD §9)
+# ---------------------------------------------------------------------------
+
+def audit_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+    settings = get_settings()
+    roles = get_roles_from_config(config)
+
+    blocked = bool(state.get("blocked", False))
+    output_blocked = bool(state.get("output_blocked", False))
+    decision = "blocked" if (blocked or output_blocked) else "allowed"
+    reason = state.get("blocked_reason", "") or state.get("output_blocked_reason", "")
+
+    started = state.get("started_at", 0.0)
+    latency_ms = int((time.monotonic() - started) * 1000) if started else 0
+
+    allowed_items = [
+        {
+            "id": c.get("id", ""),
+            "source": c.get("source", "qdrant"),
+            "type": c.get("type", "chunk"),
+        }
+        for c in state.get("reranked_context", [])
+        if c.get("id")
+    ]
+
+    log_id = write_audit(
+        settings,
+        user_id=state.get("user_id"),
+        thread_id=config.get("configurable", {}).get("thread_id"),
+        query=state.get("query", ""),
+        roles=roles,
+        decision=decision,
+        blocked_reason=reason,
+        iteration_count=state.get("iteration", 0),
+        latency_ms=latency_ms,
+        allowed_items=allowed_items,
+    )
+    return {"audit_log_id": log_id}

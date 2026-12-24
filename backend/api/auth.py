@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
+from uuid import NAMESPACE_DNS, uuid5
 
 import jwt
 from fastapi import Depends, HTTPException, status
@@ -16,6 +17,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from shared.config import get_settings
 
 _bearer = HTTPBearer(auto_error=False)
+
+
+def _stub_user_id(username: str) -> str:
+    return str(uuid5(NAMESPACE_DNS, f"stub-user:{username}"))
 
 
 @dataclass(frozen=True)
@@ -34,11 +39,16 @@ _STUB_USERS: dict[str, tuple[str, list[str]]] = {
 }
 
 
+# def authenticate(username: str, password: str) -> User | None:
+#     entry = _STUB_USERS.get(username)
+#     if not entry or entry[0] != password:
+#         return None
+#     return User(user_id=f"u-{username}", username=username, roles=list(entry[1]))
 def authenticate(username: str, password: str) -> User | None:
     entry = _STUB_USERS.get(username)
     if not entry or entry[0] != password:
         return None
-    return User(user_id=f"u-{username}", username=username, roles=list(entry[1]))
+    return User(user_id=_stub_user_id(username), username=username, roles=list(entry[1]))
 
 
 def issue_token(user: User) -> str:

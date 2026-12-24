@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -47,6 +48,10 @@ class AgentState(TypedDict, total=False):
     output_blocked: bool
     output_blocked_reason: str
 
+    # --- Audit ---
+    started_at: float
+    audit_log_id: int | None
+
 
 def get_roles_from_config(config: RunnableConfig) -> list[str]:
     """Read roles from trusted config (JWT-verified at API layer)."""
@@ -80,6 +85,8 @@ def make_initial_state(
         used_node_ids=[],
         output_blocked=False,
         output_blocked_reason="",
+        started_at=time.monotonic(),
+        audit_log_id=None,
     )
 
 
