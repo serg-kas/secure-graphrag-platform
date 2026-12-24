@@ -93,13 +93,17 @@
 │   ├── vault/
 │   ├── observability/      # OTel, Prometheus, Grafana
 │   └── models/             # веса модели (gitignored, air-gap)
-├── backend/        # FastAPI, LangGraph-агенты, ingestion, guardrails, RBAC
-│   ├── api/
-│   ├── agents/
-│   ├── ingestion/
-│   ├── guardrails/
-│   ├── rbac/
-│   └── tests/
+├── backend/           # FastAPI, LangGraph-агенты, ingestion, guardrails, RBAC
+│   ├── shared/        # config, logging, OTel, embedder
+│   ├── rbac/          # Qdrant/Neo4j RBAC-фильтры
+│   ├── ingestion/     # PDF-парсер, чанкер, ACL, writers, pipeline
+│   ├── guardrails/    # PII, prompt injection, citation check
+│   ├── orchestrator/  # LangGraph-агент (state, nodes, graph)
+│   ├── api/           # FastAPI Gateway (JWT, /chat, SSE)
+│   ├── frontend/      # Streamlit UI
+│   ├── Dockerfile
+│   ├── pyproject.toml
+│   └── README.md
 ├── docs/           # ADD, ADR, чек-лист замеров
 │   ├── ADD.md
 │   ├── measurements-checklist.md
