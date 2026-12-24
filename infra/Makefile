@@ -4,7 +4,7 @@ help:
 	@echo "secure-graphrag-platform — infra commands"
 	@echo ""
 	@echo "  make up             — start full stack (requires NVIDIA GPU)"
-	@echo "  make up-no-gpu      — start stack WITHOUT vLLM (partial check only)"
+	@echo "  make up-no-gpu      — start stack WITHOUT vLLM (EchoLLM fallback; works end-to-end)"
 	@echo "  make down           — stop stack (keep volumes)"
 	@echo "  make reset          — stop stack + remove volumes (DESTRUCTIVE)"
 	@echo "  make logs           — follow logs"
@@ -25,11 +25,13 @@ up:
 # --- partial stack (no vLLM) — for infra verification only -----------------
 
 up-no-gpu:
-	@echo "⚠️  Partial start: vLLM is NOT started. This is for infra checks only,"
-	@echo "    not for demo. See infra/QUICKSTART.md → «Без NVIDIA GPU»."
+	@echo "⚠️  Partial start: vLLM is NOT started (EchoLLM fallback is used)."
+	@echo "    Full stack minus real LLM — works end-to-end for RBAC / GraphRAG / UI checks."
+	@echo "    See infra/QUICKSTART.md → «Без NVIDIA GPU»."
 	docker compose up -d \
 		qdrant neo4j neo4j-init postgres vault \
-		otel-collector jaeger prometheus grafana
+		otel-collector jaeger prometheus grafana \
+		api frontend
 
 # --- lifecycle --------------------------------------------------------------
 

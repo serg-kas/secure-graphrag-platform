@@ -176,39 +176,29 @@ curl -sS --max-time 3 https://example.com >/dev/null && echo "INTERNET" || echo 
 
 ---
 
-## Без NVIDIA GPU (частичная проверка)
+## Без NVIDIA GPU (EchoLLM fallback)
 
-> ⚠️ **Это НЕ демо-режим.** vLLM не запускается, агент и frontend
-> отсутствуют. Режим нужен только чтобы проверить, что БД, Vault,
-> observability и air-gap настроены корректно — например, на машине без GPU.
-
-### Что упадёт
-
-| Шаг | Ошибка |
-|---|---|
-| `make check-gpu` | `nvidia-smi failed` / `Docker cannot see GPU` |
-| `make up` | ненулевой код + ошибка по `vllm`; остальные сервисы стартуют |
-| Проверки 4 и 5 (vLLM) | `Connection refused` на `localhost:8000` |
+> ⚠️ **Это не полноценное демо** — vLLM не запускается, модель не работает.
+> Но весь остальной стек работает end-to-end: ingestion, Qdrant, Neo4j,
+> RBAC-фильтры, LangGraph-агент, FastAPI Gateway, Streamlit UI — с **EchoLLM**
+> (детерминированный fallback вместо LLM). Достаточно для проверки
+> инфраструктуры, RBAC и GraphRAG.
 
 ### Запуск без GPU
 
 ```bash
 cd secure-graphrag-platform/infra
 
-# .env
-chmod +x scripts/gen-env.sh
 ./scripts/gen-env.sh
 set -a; source .env; set +a
 
-# Поднять всё, кроме vLLM
 make up-no-gpu
 make ps
 ```
 
 `make up-no-gpu` поднимает: `qdrant`, `neo4j`, `neo4j-init`, `postgres`,
-`vault`, `otel-collector`, `jaeger`, `prometheus`, `grafana`.
-
-В `make ps` **не должно быть `sgrag-vllm`** — это норма.
+`vault`, `otel-collector`, `jaeger`, `prometheus`, `grafana`, **`api`**,
+**`frontend`**. `sgrag-vllm` отсутствует — это ожидаемо.
 
 ### Что проверять
 
@@ -217,24 +207,70 @@ make ps
 | 1 | Qdrant `/healthz` | ✅ `healthz check passed` |
 | 2 | Neo4j `SHOW CONSTRAINTS` | ✅ 5 constraints |
 | 3 | PostgreSQL `\dt` | ✅ 10 таблиц |
-| 4 | vLLM `/v1/models` | ⏭ **пропустить** (нет GPU) |
-| 5 | vLLM генерация | ⏭ **пропустить** (нет GPU) |
+| 4 | vLLM `/v1/models` | ⏭ **пропустить** |
+| 5 | vLLM генерация | ⏭ **пропустить** |
 | 6 | Vault `/v1/sys/health` | ✅ `{"initialized":true,...}` |
-| 7 | Jaeger / Grafana / Prometheus | ✅ 200 / 302 / 302 |
+| 7 | Jaeger / Grafana / Prometheus | ✅ 200 / 302 / 200 (`/-/healthy`) |
+| 8 | **API `/healthz`** | ✅ `{"status":"ok"}` |
+| 9 | **API login + chat (EchoLLM)** | ✅ ответ с `[ECHO]` |
+| 10 | **RBAC end-to-end** | ✅ `bob` не видит секрет |
+| 11 | **Frontend UI** | ✅ http://localhost:8501 открывается |
 
-Пройдено должно быть **5 из 7** (проверки 1, 2, 3, 6, 7) + air-gap.
+### Проверка API + RBAC (без GPU)
+
+```bash
+set -a; source .env; set +a
+
+# 8. API healthz
+curl -s http://localhost:8080/healthz
+
+# 9. Login → token
+ALICE=$(curl -s -X POST http://localhost:8080/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","password":"alice-pass"}' \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+
+BOB=$(curl -s -X POST http://localhost:8080/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"bob","password":"bob-pass"}' \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+
+# 10. Chat: alice (finance) — если есть ingestion, увидит; без ingestion — «Недостаточно информации»
+curl -s -X POST http://localhost:8080/chat \
+  -H "Authorization: Bearer $ALICE" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"тестовый запрос"}' | python3 -m json.tool
+
+# 11. Frontend
+curl -sI http://localhost:8501 | head -1
+```
+
+### Проверка RBAC end-to-end (как в интеграционных тестах)
+
+```bash
+cd ~/bin-new/secure-graphrag-platform/backend
+source .venv/bin/activate
+
+export NEO4J_PASSWORD=$(grep '^NEO4J_PASSWORD=' ../infra/.env | cut -d= -f2)
+export POSTGRES_DSN="postgresql://sgrag:$(grep '^POSTGRES_PASSWORD=' ../infra/.env | cut -d= -f2)@localhost:5432/sgrag"
+
+pytest orchestrator/ -m integration -v
+# → 3 passed: finance видит, viewer НЕ видит, пустые роли fail-closed
+```
 
 ### Что это доказывает
 
 - БД-схемы (PostgreSQL, Neo4j, Qdrant) применяются корректно.
 - Vault работает, секреты доступны.
-- Observability-стек (OTel, Jaeger, Prometheus, Grafana) поднимается.
-- Docker-сети настроены согласно ADD §6.5 (`dmz`, `control`, `data`, `obs`, `secrets`).
-  Air-gap обеспечивается на уровне хоста/сегмента сети, не Docker-сетей.
+- Observability-стек поднимается.
+- **RBAC-фильтры работают end-to-end** (TC-01 из ADR-003).
+- **API и Frontend работают** (с EchoLLM).
+- **LangGraph-агент проходит полный цикл**: guard_in → planner → retrieve → graph_expand → rerank → generate → reflect → guard_out.
 
 ### Что это НЕ доказывает
 
-- Работу vLLM, Qwen2.5-VL, агента, retrieval, RBAC-фильтров, guardrails — это проверяется только на машине с NVIDIA GPU (или в полном демо).
+- Качество реальной LLM (vLLM / Qwen2.5-VL) — только на машине с GPU.
+- Качество русского OCR (VLM) — там же.
 
 ---
 

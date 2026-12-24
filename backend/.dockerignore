@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Tests & docs (not needed in image)
+**/tests/
+*.md
+!README.md
+
+# Local
+.env
+.env.*
+!.env.example
+
+# Git
+.git/
+.gitignore

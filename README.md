@@ -212,13 +212,13 @@ open http://localhost:3000    # Grafana (admin / $GRAFANA_ADMIN_PASSWORD)
 | Qdrant | http://localhost:6333 | ✅ работает |
 | Neo4j Browser | http://localhost:7474 | ✅ работает (`neo4j` / `$NEO4J_PASSWORD`) |
 | PostgreSQL | `localhost:5432` | ✅ работает (`sgrag` / `$POSTGRES_PASSWORD`) |
-| vLLM | http://localhost:8000 | ✅ работает |
+| vLLM | http://localhost:8000 | ✅ работает (только с GPU) |
 | Vault (dev) | http://localhost:8200 | ✅ работает (token: `$VAULT_ROOT_TOKEN`) |
 | Jaeger UI | http://localhost:16686 | ✅ работает |
 | Prometheus | http://localhost:9090 | ✅ работает |
 | Grafana | http://localhost:3000 | ✅ работает (`admin` / `$GRAFANA_ADMIN_PASSWORD`) |
-| Orchestrator / API Gateway | — | ⏳ в разработке |
-| Frontend | — | ⏳ в разработке |
+| **API Gateway** | http://localhost:8080 | ✅ работает |
+| **Frontend** | http://localhost:8501 | ✅ работает |
 
 ### 6. Остановка и сброс
 

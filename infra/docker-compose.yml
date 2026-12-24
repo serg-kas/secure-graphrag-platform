@@ -269,28 +269,47 @@ services:
   # =========================================================================
   # CONTROL PLANE / DMZ — added as apps are implemented
   # =========================================================================
-  #
-  # auth:
-  #   build: ../backend/auth
-  #   networks: [control, data, obs, secrets]
-  #
-  # orchestrator:
-  #   build: ../backend/orchestrator
-  #   networks: [control, data, obs, secrets]
-  #
-  # guardrails:
-  #   build: ../backend/guardrails
-  #   networks: [control, obs]
-  #
-  # ingestion:
-  #   build: ../backend/ingestion
-  #   networks: [control, data, obs, secrets]
-  #
-  # api-gateway:
-  #   build: ../backend/api
-  #   networks: [dmz, control, obs, secrets]
-  #
-  # frontend:
-  #   build: ../backend/frontend
-  #   networks: [dmz, control]
+  api:
+    build:
+      context: ../backend
+      target: api
+    container_name: sgrag-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # Data Plane (internal hostnames inside Docker networks)
+      QDRANT_URL: http://qdrant:6333
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD}
+      POSTGRES_DSN: postgresql://sgrag:${POSTGRES_PASSWORD}@postgres:5432/sgrag
+      # vLLM: optional — api falls back to EchoLLM if unreachable
+      VLLM_URL: http://vllm:8000
+      VLLM_MODEL: qwen2.5-vl-7b
+      # Security
+      JWT_SECRET: ${JWT_SECRET}
+      # Observability
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      LOG_LEVEL: INFO
+    networks: [dmz, control, data, obs, secrets]
+    depends_on:
+      - qdrant
+      - neo4j
+      - postgres
+    # NOTE: no `depends_on: vllm` — api must start without GPU (EchoLLM fallback)
+
+  frontend:
+    build:
+      context: ../backend
+      target: frontend
+    container_name: sgrag-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8501:8501"
+    environment:
+      API_BASE_URL: http://api:8080
+    networks: [dmz]
+    depends_on:
+      - api
   
